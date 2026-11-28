@@ -161,6 +161,8 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
         window_snap: host.window_snap,
         edge_dock: host.edge_dock,
         edge_dock_startup_applied: false,
+        edge_dock_append_on_startup: false,
+        suppress_exit_relayout: false,
         last_dock_outer_size: None,
         pending_dock_resize: None,
         move_targets: host.move_targets.clone(),
@@ -835,6 +837,33 @@ fn passive_global_sync_edge_dock_updates_state_without_writing_config() {
     assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::OFF);
     assert!(!app.edge_dock_startup_applied);
     assert_eq!(std::fs::read(&config_path).unwrap(), before_bytes);
+
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn edge_dock_lifecycle_effects_update_visibility_resize_and_exit_state_cleanly() {
+    let (mut app, temp) = test_app("edge-dock-lifecycle-effects");
+    let ctx = Context::default();
+
+    app.edge_dock = moe_frame::edge_dock::EdgeDock::RIGHT;
+    app.edge_dock_append_on_startup = true;
+    app.pending_dock_resize = Some(([480, 320], 9_999));
+
+    // 隐藏效果：发出 Visible(false) 并清掉待落地尺寸保护与手势残余，不改停靠模式。
+    app.dispatch(&ctx, vec![moe_frame::app_core::Effect::HideFrame]);
+    assert!(app.pending_dock_resize.is_none());
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::RIGHT);
+
+    // 显示效果：清掉首帧队尾标记并置已落位标记，发出 Visible(true) + Focus。
+    app.dispatch(&ctx, vec![moe_frame::app_core::Effect::ShowFrame]);
+    assert!(!app.edge_dock_append_on_startup);
+    assert!(app.edge_dock_startup_applied);
+
+    // 退出效果（含退出全部抑制标记）：正常进入 exiting 态。
+    app.suppress_exit_relayout = true;
+    app.dispatch(&ctx, vec![moe_frame::app_core::Effect::Exit]);
+    assert!(app.exiting);
 
     let _ = std::fs::remove_dir_all(temp);
 }

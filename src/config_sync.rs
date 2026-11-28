@@ -168,7 +168,11 @@ impl ConfigSync {
                 .max_by_key(|(number, _)| *number)
                 .map(|(_, position)| position)
         });
-        let initial = initial_position(saved_position, previous_position);
+        let initial = if config.general.edge_dock.is_active() {
+            saved_position
+        } else {
+            initial_position(saved_position, previous_position)
+        };
         let saved_geom = match (saved_position, initial) {
             (None, Some(position)) => (
                 Some(position[0] as i64),

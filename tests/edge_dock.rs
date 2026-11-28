@@ -3,9 +3,9 @@
 
 use moe_frame::{
     edge_dock::{
-        effective_window_snap, snap_detach_menu_visible, solve_multi_frame, solve_single_frame,
-        DockFrameInput, DockOrderMode, DockPlacement, EdgeDock, EdgeDockButton, HorizontalDock,
-        VerticalDock,
+        effective_window_snap, plan_gesture_relayout, snap_detach_menu_visible, solve_multi_frame,
+        solve_single_frame, startup_order_mode, DockFrameInput, DockOrderMode, DockPlacement,
+        EdgeDock, EdgeDockButton, GestureKind, GestureRelayoutInput, HorizontalDock, VerticalDock,
     },
     snap::WindowRect,
 };
@@ -764,5 +764,436 @@ fn multi_frame_preserve_order_uses_pre_resize_sort_rect_and_keeps_wrapped_column
                 rect: WindowRect::from_pos_size([0.0, 450.0], [200.0, 120.0]),
             },
         ]
+    );
+}
+
+#[test]
+fn drag_reorder_inserts_by_drop_center_shifts_single_edge_lead_and_picks_closest_band() {
+    let monitor = WindowRect::from_edges([0.0, 0.0, 1920.0, 1080.0]);
+    let work_area = WindowRect::from_edges([0.0, 0.0, 1920.0, 1040.0]);
+
+    // 1) 单边靠右：队伍 [A(y=100..300), B(y=300..500), C(y=500..700)]。
+    //    拖动排头 A 到 y=180..380（中心 280 < B 中心 400）：A 仍为排头，整队自由轴起点跟随平移到 180。
+    let a = dock_input(
+        1,
+        1,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([1620.0, 100.0], [300.0, 200.0]),
+    );
+    let b = dock_input(
+        2,
+        2,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([1670.0, 300.0], [250.0, 200.0]),
+    );
+    let c = dock_input(
+        3,
+        3,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([1720.0, 500.0], [200.0, 200.0]),
+    );
+    let lead_drop = WindowRect::from_pos_size([1200.0, 180.0], [300.0, 200.0]);
+    let shifted = solve_multi_frame(
+        EdgeDock::RIGHT,
+        &[a, b, c],
+        DockOrderMode::DragReorder {
+            dragged_id: 1,
+            drop_rect: lead_drop,
+        },
+    );
+    assert_eq!(
+        shifted,
+        vec![
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([1620.0, 180.0], [300.0, 200.0]),
+            },
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([1670.0, 380.0], [250.0, 200.0]),
+            },
+            DockPlacement {
+                id: 3,
+                rect: WindowRect::from_pos_size([1720.0, 580.0], [200.0, 200.0]),
+            },
+        ]
+    );
+
+    // 2) 单边靠右：拖过 B、插入 B 与 C 之间（drop 中心 520 介于 B=400 与 C=600 之间）。
+    //    排头变为剩余首窗 B（保持 B 原自由轴 y=300），次序变成 [B, A, C]。
+    let between_drop = WindowRect::from_pos_size([1300.0, 420.0], [300.0, 200.0]);
+    let reordered = solve_multi_frame(
+        EdgeDock::RIGHT,
+        &[a, b, c],
+        DockOrderMode::DragReorder {
+            dragged_id: 1,
+            drop_rect: between_drop,
+        },
+    );
+    assert_eq!(
+        reordered,
+        vec![
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([1670.0, 300.0], [250.0, 200.0]),
+            },
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([1620.0, 500.0], [300.0, 200.0]),
+            },
+            DockPlacement {
+                id: 3,
+                rect: WindowRect::from_pos_size([1720.0, 700.0], [200.0, 200.0]),
+            },
+        ]
+    );
+
+    // 3) 左下角（自下而上）：原本 [A(底 1040, y=840..1040), B(底 840, y=640..840)]。
+    //    把 B 拖到最底端以下（drop y=900..1100，中心 1000 > A 中心 940），B 成为新首位（底 1040）。
+    let bl_a = dock_input(
+        1,
+        1,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([0.0, 840.0], [240.0, 200.0]),
+    );
+    let bl_b = dock_input(
+        2,
+        2,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([0.0, 640.0], [240.0, 200.0]),
+    );
+    let bl_reordered = solve_multi_frame(
+        EdgeDock::BOTTOM_LEFT,
+        &[bl_a, bl_b],
+        DockOrderMode::DragReorder {
+            dragged_id: 2,
+            drop_rect: WindowRect::from_pos_size([30.0, 900.0], [240.0, 200.0]),
+        },
+    );
+    assert_eq!(
+        bl_reordered,
+        vec![
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([0.0, 840.0], [240.0, 200.0]),
+            },
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([0.0, 640.0], [240.0, 200.0]),
+            },
+        ]
+    );
+
+    // 4) 已折列多带：左上角工作区高 500。列 0 为 [f1(h=250), f2(h=250)]，列 1 为 [f3(x=200, h=200)]。
+    //    将 f1 拖到列 1 中 f3 下方（x=220..420 中心 320 更靠近列 1 中心 300，y=220..470 中心 345 > f3 中心 100）：
+    //    次序应变成 [f2, f3, f1] —— f2 与 f3 填进列 0 (250+200=450<=500)，f1 排在 f3 之后折到列 1。
+    let wrap_mon = WindowRect::from_edges([0.0, 0.0, 1000.0, 500.0]);
+    let wrap_work = WindowRect::from_edges([0.0, 0.0, 1000.0, 500.0]);
+    let wf1 = dock_input(
+        10,
+        1,
+        wrap_mon,
+        wrap_work,
+        WindowRect::from_pos_size([0.0, 0.0], [200.0, 250.0]),
+    );
+    let wf2 = dock_input(
+        20,
+        2,
+        wrap_mon,
+        wrap_work,
+        WindowRect::from_pos_size([0.0, 250.0], [200.0, 250.0]),
+    );
+    let wf3 = dock_input(
+        30,
+        3,
+        wrap_mon,
+        wrap_work,
+        WindowRect::from_pos_size([200.0, 0.0], [200.0, 200.0]),
+    );
+    let band_reordered = solve_multi_frame(
+        EdgeDock::TOP_LEFT,
+        &[wf1, wf2, wf3],
+        DockOrderMode::DragReorder {
+            dragged_id: 10,
+            drop_rect: WindowRect::from_pos_size([220.0, 220.0], [200.0, 250.0]),
+        },
+    );
+    assert_eq!(
+        band_reordered,
+        vec![
+            DockPlacement {
+                id: 20,
+                rect: WindowRect::from_pos_size([0.0, 0.0], [200.0, 250.0]),
+            },
+            DockPlacement {
+                id: 30,
+                rect: WindowRect::from_pos_size([0.0, 250.0], [200.0, 200.0]),
+            },
+            DockPlacement {
+                id: 10,
+                rect: WindowRect::from_pos_size([200.0, 0.0], [200.0, 250.0]),
+            },
+        ]
+    );
+}
+
+#[test]
+fn append_end_places_new_frame_at_monitor_tail_regardless_of_initial_pos_or_instance_number() {
+    let monitor = WindowRect::from_edges([0.0, 0.0, 1920.0, 1080.0]);
+    let work_area = WindowRect::from_edges([0.0, 0.0, 1920.0, 1040.0]);
+
+    // 已有两扇停在右侧中段：f2(inst=2, y=200..400), f3(inst=3, y=400..600)。
+    // 新开一扇（即便复用释放出来的最小实例编号 inst=1、且初始开在屏幕左上角 (0, 0)），
+    // 也必须直接追加到队尾，且保留既有排头 f2 的自由轴起点 y=200。
+    let f2 = dock_input(
+        20,
+        2,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([1670.0, 200.0], [250.0, 200.0]),
+    );
+    let f3 = dock_input(
+        30,
+        3,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([1620.0, 400.0], [300.0, 200.0]),
+    );
+    let new_frame = dock_input(
+        10,
+        1,
+        monitor,
+        work_area,
+        WindowRect::from_pos_size([0.0, 0.0], [220.0, 180.0]),
+    );
+    let appended = solve_multi_frame(
+        EdgeDock::RIGHT,
+        &[new_frame, f3, f2],
+        DockOrderMode::AppendEnd { appended_id: 10 },
+    );
+    assert_eq!(
+        appended,
+        vec![
+            DockPlacement {
+                id: 20,
+                rect: WindowRect::from_pos_size([1670.0, 200.0], [250.0, 200.0]),
+            },
+            DockPlacement {
+                id: 30,
+                rect: WindowRect::from_pos_size([1620.0, 400.0], [300.0, 200.0]),
+            },
+            DockPlacement {
+                id: 10,
+                rect: WindowRect::from_pos_size([1700.0, 600.0], [220.0, 180.0]),
+            },
+        ]
+    );
+
+    // 独窗新开时直接停在目标边缘（不依赖既有伙伴）。
+    let solo = solve_multi_frame(
+        EdgeDock::TOP_RIGHT,
+        &[new_frame],
+        DockOrderMode::AppendEnd { appended_id: 10 },
+    );
+    assert_eq!(
+        solo,
+        vec![DockPlacement {
+            id: 10,
+            rect: WindowRect::from_pos_size([1700.0, 0.0], [220.0, 180.0]),
+        }]
+    );
+}
+
+#[test]
+fn plan_gesture_relayout_handles_cross_monitor_move_resize_and_esc_cancel() {
+    let mon_a = WindowRect::from_edges([0.0, 0.0, 1920.0, 1080.0]);
+    let work_a = WindowRect::from_edges([0.0, 0.0, 1920.0, 1040.0]);
+    let mon_b = WindowRect::from_edges([1920.0, 0.0, 3840.0, 1080.0]);
+    let work_b = WindowRect::from_edges([1920.0, 48.0, 3840.0, 1080.0]);
+    let mon_c = WindowRect::from_edges([3840.0, 0.0, 5760.0, 1080.0]);
+    let work_c = WindowRect::from_edges([3840.0, 0.0, 5760.0, 1080.0]);
+
+    let a1_start = WindowRect::from_pos_size([0.0, 0.0], [260.0, 220.0]);
+    let a1 = dock_input(1, 1, mon_a, work_a, a1_start);
+    let a2 = dock_input(
+        2,
+        2,
+        mon_a,
+        work_a,
+        WindowRect::from_pos_size([0.0, 220.0], [240.0, 200.0]),
+    );
+    let b1 = dock_input(
+        3,
+        3,
+        mon_b,
+        work_b,
+        WindowRect::from_pos_size([1920.0, 48.0], [300.0, 250.0]),
+    );
+    let c1 = dock_input(
+        4,
+        4,
+        mon_c,
+        work_c,
+        WindowRect::from_pos_size([3840.0, 0.0], [200.0, 200.0]),
+    );
+
+    // 1) Esc 取消或手势恢复：不产生任何重排命令（零副作用）。
+    let cancelled = plan_gesture_relayout(
+        EdgeDock::TOP_LEFT,
+        &[a1, a2, b1, c1],
+        GestureRelayoutInput {
+            dragged_id: 1,
+            dragged_instance_number: 1,
+            kind: GestureKind::Move,
+            cancelled: true,
+            start_rect: a1_start,
+            final_rect: a1_start,
+            source_monitor: mon_a,
+            target_monitor: mon_a,
+            target_work_area: work_a,
+        },
+    );
+    assert!(cancelled.is_empty());
+
+    // 2) 跨屏拖动搬家：把 a1 从屏幕 A 拖到屏幕 B 中 b1 下方松手。
+    //    目标屏 B 纳入 a1 排在 b1 之后，源屏 A 剩余 a2 自动补位顶到 (0, 0)，第三块屏 C 不受扰动。
+    let cross_drop = WindowRect::from_pos_size([2050.0, 360.0], [260.0, 220.0]);
+    let cross = plan_gesture_relayout(
+        EdgeDock::TOP_LEFT,
+        &[a1, a2, b1, c1],
+        GestureRelayoutInput {
+            dragged_id: 1,
+            dragged_instance_number: 1,
+            kind: GestureKind::Move,
+            cancelled: false,
+            start_rect: a1_start,
+            final_rect: cross_drop,
+            source_monitor: mon_a,
+            target_monitor: mon_b,
+            target_work_area: work_b,
+        },
+    );
+    assert_eq!(
+        cross,
+        vec![
+            DockPlacement {
+                id: 3,
+                rect: WindowRect::from_pos_size([1920.0, 48.0], [300.0, 250.0]),
+            },
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([1920.0, 298.0], [260.0, 220.0]),
+            },
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([0.0, 0.0], [240.0, 200.0]),
+            },
+        ]
+    );
+
+    // 3) 跨屏拖入原本无相框的屏幕 C：目标屏 C 立即停靠，源屏 A 立即补位。
+    let into_empty = plan_gesture_relayout(
+        EdgeDock::TOP_LEFT,
+        &[a1, a2],
+        GestureRelayoutInput {
+            dragged_id: 1,
+            dragged_instance_number: 1,
+            kind: GestureKind::Move,
+            cancelled: false,
+            start_rect: a1_start,
+            final_rect: WindowRect::from_pos_size([4000.0, 200.0], [260.0, 220.0]),
+            source_monitor: mon_a,
+            target_monitor: mon_c,
+            target_work_area: work_c,
+        },
+    );
+    assert_eq!(
+        into_empty,
+        vec![
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([3840.0, 0.0], [260.0, 220.0]),
+            },
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([0.0, 0.0], [240.0, 200.0]),
+            },
+        ]
+    );
+
+    // 4) 缩放松手：把 a2 顶边向上拖越过 a1（final_rect.top=50 < a1.top 0 不成立但若 a1.top=100、
+    //    a2 从 320 向上拉到 top=50），仍按 start_rect(320) 保序，绝不因拖上边缩放越位到 a1 前面。
+    let a1_mid = dock_input(
+        1,
+        1,
+        mon_a,
+        work_a,
+        WindowRect::from_pos_size([0.0, 100.0], [260.0, 220.0]),
+    );
+    let a2_start = WindowRect::from_pos_size([0.0, 320.0], [240.0, 200.0]);
+    let a2_resized = WindowRect::from_pos_size([0.0, 50.0], [300.0, 470.0]);
+    let resized = plan_gesture_relayout(
+        EdgeDock::LEFT,
+        &[a1_mid, dock_input(2, 2, mon_a, work_a, a2_resized)],
+        GestureRelayoutInput {
+            dragged_id: 2,
+            dragged_instance_number: 2,
+            kind: GestureKind::Resize,
+            cancelled: false,
+            start_rect: a2_start,
+            final_rect: a2_resized,
+            source_monitor: mon_a,
+            target_monitor: mon_a,
+            target_work_area: work_a,
+        },
+    );
+    assert_eq!(
+        resized,
+        vec![
+            DockPlacement {
+                id: 1,
+                rect: WindowRect::from_pos_size([0.0, 100.0], [260.0, 220.0]),
+            },
+            DockPlacement {
+                id: 2,
+                rect: WindowRect::from_pos_size([0.0, 320.0], [300.0, 470.0]),
+            },
+        ]
+    );
+}
+
+#[test]
+fn startup_order_mode_distinguishes_recovery_from_newly_opened_frames() {
+    // 恢复启动（带 --instance <N>）：一律按落盘位置恢复既有排列次序。
+    assert_eq!(
+        startup_order_mode(true, true, 2, 99),
+        DockOrderMode::ByPosition
+    );
+    assert_eq!(
+        startup_order_mode(true, false, 1, 99),
+        DockOrderMode::ByPosition
+    );
+    // 1 号冷启动且无活伙伴：按位置顺排。
+    assert_eq!(
+        startup_order_mode(false, false, 1, 99),
+        DockOrderMode::ByPosition
+    );
+    // 非恢复启动且已有活伙伴（包含退出 1 号后重开补号）或非 1 号新开：直接追加到队尾。
+    assert_eq!(
+        startup_order_mode(false, true, 1, 99),
+        DockOrderMode::AppendEnd { appended_id: 99 }
+    );
+    assert_eq!(
+        startup_order_mode(false, true, 2, 99),
+        DockOrderMode::AppendEnd { appended_id: 99 }
+    );
+    assert_eq!(
+        startup_order_mode(false, false, 2, 99),
+        DockOrderMode::AppendEnd { appended_id: 99 }
     );
 }

@@ -212,13 +212,21 @@ pub struct DockFrameInput {
     pub sort_rect: WindowRect,
 }
 
-/// 多相框排布定序策略（供改设置、改尺寸保序及后续拖动/新开扩展共用）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 多相框排布定序策略（供改设置、改尺寸保序、拖放松手换序及新开入队共用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DockOrderMode {
     /// 按主轴当前位置顺排（首次开启、切换停靠方向）：同位按实例编号升序兜底。
     ByPosition,
     /// 尺寸变化与稳态重排保序：按既有纵深带（列/行）与主轴位置保持相对次序。
     PreserveOrder,
+    /// 拖动松手换序：移除被拖相框后对其余相框保序，再按落点副轴就近选带、
+    /// 主轴中心坐标插入该带（单边排头落在首位时随之平移自由轴起点）。
+    DragReorder {
+        dragged_id: u64,
+        drop_rect: WindowRect,
+    },
+    /// 新开相框入队：对其余相框保序后直接附加到该显示器队伍末尾。
+    AppendEnd { appended_id: u64 },
 }
 
 /// 单窗贴边停靠求解输出：窗口身份与目标物理外框矩形（尺寸不变）。
@@ -226,6 +234,111 @@ pub enum DockOrderMode {
 pub struct DockPlacement {
     pub id: u64,
     pub rect: WindowRect,
+}
+
+/// 模态拖动/缩放手势种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    Move,
+    Resize,
+}
+
+/// 模态手势完成后的纯重排输入（物理像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GestureRelayoutInput {
+    pub dragged_id: u64,
+    pub dragged_instance_number: u32,
+    pub kind: GestureKind,
+    pub cancelled: bool,
+    pub start_rect: WindowRect,
+    pub final_rect: WindowRect,
+    pub source_monitor: WindowRect,
+    pub target_monitor: WindowRect,
+    pub target_work_area: WindowRect,
+}
+
+/// 贴边停靠开启时启动首帧的入队策略：
+/// - 恢复启动（`--instance <N>`）或 1 号冷启动（无活伙伴）按位置恢复既有顺序；
+/// - 非恢复启动且已有活伙伴或非 1 号新开（双击程序 / 托盘「新建相框」）直接排入队尾。
+pub const fn startup_order_mode(
+    is_recovered_launch: bool,
+    has_live_partners_at_launch: bool,
+    instance_number: u32,
+    own_id: u64,
+) -> DockOrderMode {
+    if is_recovered_launch {
+        DockOrderMode::ByPosition
+    } else if has_live_partners_at_launch || instance_number > 1 {
+        DockOrderMode::AppendEnd {
+            appended_id: own_id,
+        }
+    } else {
+        DockOrderMode::ByPosition
+    }
+}
+
+/// 规划拖动/缩放手势完成后的跨屏或同屏重排：
+/// - 停靠未激活或手势取消（如 Esc）时返回空，保持原位与队序不动；
+/// - `Move` 在目标屏按落点中心插队换序，跨屏时同时重排源屏其余相框补位；
+/// - `Resize` 同屏以 `start_rect` 保序（防拖边缩放越位），跨屏时同样补位源屏。
+pub fn plan_gesture_relayout(
+    dock: EdgeDock,
+    frames: &[DockFrameInput],
+    gesture: GestureRelayoutInput,
+) -> Vec<DockPlacement> {
+    if !dock.is_active() || gesture.cancelled {
+        return Vec::new();
+    }
+
+    let mut target_inputs: Vec<DockFrameInput> = frames
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.id != gesture.dragged_id && monitor_key_eq(item.monitor, gesture.target_monitor)
+        })
+        .collect();
+    let cross_monitor = !monitor_key_eq(gesture.source_monitor, gesture.target_monitor);
+    let dragged_sort_rect = match gesture.kind {
+        GestureKind::Move => gesture.final_rect,
+        GestureKind::Resize if cross_monitor => gesture.final_rect,
+        GestureKind::Resize => gesture.start_rect,
+    };
+    target_inputs.push(DockFrameInput {
+        id: gesture.dragged_id,
+        instance_number: gesture.dragged_instance_number,
+        monitor: gesture.target_monitor,
+        work_area: gesture.target_work_area,
+        rect: gesture.final_rect,
+        sort_rect: dragged_sort_rect,
+    });
+    let target_order = match gesture.kind {
+        GestureKind::Move => DockOrderMode::DragReorder {
+            dragged_id: gesture.dragged_id,
+            drop_rect: gesture.final_rect,
+        },
+        GestureKind::Resize => DockOrderMode::PreserveOrder,
+    };
+    let mut placements = solve_multi_frame(dock, &target_inputs, target_order);
+
+    if cross_monitor {
+        let source_inputs: Vec<DockFrameInput> = frames
+            .iter()
+            .copied()
+            .filter(|item| {
+                item.id != gesture.dragged_id
+                    && monitor_key_eq(item.monitor, gesture.source_monitor)
+            })
+            .collect();
+        if !source_inputs.is_empty() {
+            placements.extend(solve_multi_frame(
+                dock,
+                &source_inputs,
+                DockOrderMode::PreserveOrder,
+            ));
+        }
+    }
+
+    placements
 }
 
 /// 将给定尺寸与目标左上角钳制进工作区边界内（0 像素边界；窗口大于
@@ -359,7 +472,54 @@ fn band_key(dock: EdgeDock, rect: WindowRect) -> f32 {
     }
 }
 
-fn sort_monitor_group(dock: EdgeDock, group: &mut [DockFrameInput], order: DockOrderMode) {
+fn primary_center_key(dock: EdgeDock, rect: WindowRect) -> f32 {
+    match layout_axis(dock) {
+        LayoutAxis::VerticalTopDown => (rect.top + rect.bottom) * 0.5,
+        LayoutAxis::VerticalBottomUp => -((rect.top + rect.bottom) * 0.5),
+        LayoutAxis::HorizontalLeftRight => (rect.left + rect.right) * 0.5,
+    }
+}
+
+fn secondary_span(dock: EdgeDock, rect: WindowRect) -> (f32, f32) {
+    match layout_axis(dock) {
+        LayoutAxis::HorizontalLeftRight => (rect.top, rect.bottom),
+        LayoutAxis::VerticalTopDown | LayoutAxis::VerticalBottomUp => (rect.left, rect.right),
+    }
+}
+
+fn secondary_center(dock: EdgeDock, rect: WindowRect) -> f32 {
+    let (min_s, max_s) = secondary_span(dock, rect);
+    (min_s + max_s) * 0.5
+}
+
+fn band_ranges(dock: EdgeDock, group: &[DockFrameInput]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < group.len() {
+        let anchor = band_key(dock, group[start].sort_rect);
+        let mut end = start + 1;
+        while end < group.len() && (band_key(dock, group[end].sort_rect) - anchor) <= BAND_TOLERANCE
+        {
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+fn band_secondary_center(dock: EdgeDock, band: &[DockFrameInput]) -> f32 {
+    let mut min_s = f32::INFINITY;
+    let mut max_s = f32::NEG_INFINITY;
+    for item in band {
+        let (a, b) = secondary_span(dock, item.sort_rect);
+        min_s = min_s.min(a);
+        max_s = max_s.max(b);
+    }
+    (min_s + max_s) * 0.5
+}
+
+fn sort_monitor_group(dock: EdgeDock, group: &mut Vec<DockFrameInput>, order: DockOrderMode) {
     match order {
         DockOrderMode::ByPosition => sort_by_primary_bucketed(dock, group),
         DockOrderMode::PreserveOrder => {
@@ -372,18 +532,56 @@ fn sort_monitor_group(dock: EdgeDock, group: &mut [DockFrameInput], order: DockO
                     .then_with(|| a.instance_number.cmp(&b.instance_number))
                     .then_with(|| a.id.cmp(&b.id))
             });
-            let mut start = 0;
-            while start < group.len() {
-                let anchor = band_key(dock, group[start].sort_rect);
-                let mut end = start + 1;
-                while end < group.len()
-                    && (band_key(dock, group[end].sort_rect) - anchor) <= BAND_TOLERANCE
-                {
-                    end += 1;
-                }
-                sort_by_primary_bucketed(dock, &mut group[start..end]);
-                start = end;
+            for range in band_ranges(dock, group) {
+                sort_by_primary_bucketed(dock, &mut group[range]);
             }
+        }
+        DockOrderMode::DragReorder {
+            dragged_id,
+            drop_rect,
+        } => {
+            let Some(pos) = group.iter().position(|item| item.id == dragged_id) else {
+                sort_monitor_group(dock, group, DockOrderMode::PreserveOrder);
+                return;
+            };
+            let mut dragged = group.remove(pos);
+            dragged.sort_rect = drop_rect;
+            if group.is_empty() {
+                group.push(dragged);
+                return;
+            }
+            sort_monitor_group(dock, group, DockOrderMode::PreserveOrder);
+            let bands = band_ranges(dock, group);
+            let drop_sec = secondary_center(dock, drop_rect);
+            let target_band = bands
+                .into_iter()
+                .min_by(|a, b| {
+                    let dist_a = (drop_sec - band_secondary_center(dock, &group[a.clone()])).abs();
+                    let dist_b = (drop_sec - band_secondary_center(dock, &group[b.clone()])).abs();
+                    dist_a.total_cmp(&dist_b)
+                })
+                .unwrap_or(0..group.len());
+            let drop_primary = primary_center_key(dock, drop_rect);
+            let insert_offset = group[target_band.clone()]
+                .iter()
+                .position(|existing| {
+                    drop_primary
+                        .total_cmp(&primary_center_key(dock, existing.sort_rect))
+                        .then_with(|| dragged.instance_number.cmp(&existing.instance_number))
+                        .then_with(|| dragged.id.cmp(&existing.id))
+                        == std::cmp::Ordering::Less
+                })
+                .unwrap_or(target_band.len());
+            group.insert(target_band.start + insert_offset, dragged);
+        }
+        DockOrderMode::AppendEnd { appended_id } => {
+            let Some(pos) = group.iter().position(|item| item.id == appended_id) else {
+                sort_monitor_group(dock, group, DockOrderMode::PreserveOrder);
+                return;
+            };
+            let appended = group.remove(pos);
+            sort_monitor_group(dock, group, DockOrderMode::PreserveOrder);
+            group.push(appended);
         }
     }
 }

@@ -100,6 +100,40 @@ static MODAL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 轻量唤醒消息收到时用于立即触发一帧重绘的 egui 上下文（ADR-0006）。
 static WAKEUP_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
+/// 自研模态拖动/缩放正常完成后的结算事实（贴边停靠专题工单 03）：
+/// 仅在非取消正常松手 / 丢失捕获时记录，供宿主在下一帧消费并做
+/// 同屏换序 / 跨屏双屏联动 / 缩放松手保序重排。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModalGestureOutcome {
+    pub(crate) kind: moe_frame::edge_dock::GestureKind,
+    pub(crate) start_rect: WindowRect,
+    pub(crate) final_rect: WindowRect,
+    pub(crate) source_monitor: Option<WindowRect>,
+}
+
+static COMPLETED_GESTURE: Mutex<Option<ModalGestureOutcome>> = Mutex::new(None);
+
+/// 取出并消费最近一次正常完成的模态拖动/缩放手势事实。
+pub(crate) fn take_completed_gesture() -> Option<ModalGestureOutcome> {
+    COMPLETED_GESTURE
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+/// 清除待处理的模态手势结算（Esc 取消、隐藏或卸载子类化时调用）。
+pub(crate) fn clear_completed_gesture() {
+    if let Ok(mut guard) = COMPLETED_GESTURE.lock() {
+        *guard = None;
+    }
+}
+
+fn record_completed_gesture(outcome: ModalGestureOutcome) {
+    if let Ok(mut guard) = COMPLETED_GESTURE.lock() {
+        *guard = Some(outcome);
+    }
+}
+
 /// 一次原生拖动的会话状态：开始时枚举一次的伙伴（矩形每帧经
 /// GetWindowRect 刷新，与伙伴各自的显示器矩形事实成对保存，
 /// 供 WM_MOVING 每帧同屏过滤）、本次拖动的搬运集合（拖动开
@@ -166,6 +200,7 @@ pub(crate) fn uninstall(hwnd: isize) {
     if let Ok(mut guard) = WAKEUP_CTX.lock() {
         *guard = None;
     }
+    clear_completed_gesture();
     if let Ok(mut session) = DRAG_SESSION.lock() {
         *session = None;
     }
@@ -594,6 +629,7 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
     let Some(start_cursor) = cursor_pos() else {
         return;
     };
+    let source_monitor = snap_enum::monitor_rect_physical(own_id);
     // 最小尺寸（物理像素）：库的逻辑常量 MIN_WINDOW_SIDE 按
     // 本窗 DPI 换算——DefWindowProc 曾以最小跟踪尺寸代劳的
     // 钳制在环里按此补齐；最大跟踪尺寸仓库无既有常量，不复
@@ -614,6 +650,7 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
         // esc_press_edge）。
         let mut esc_was_down = esc_is_down();
         let mut restore = false;
+        let mut completed = false;
         let mut finished = false;
         while !finished {
             let mut msg: MSG = std::mem::zeroed();
@@ -640,6 +677,7 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
             esc_was_down = esc_down;
             match msg.message {
                 WM_LBUTTONUP if msg.hwnd == hwnd => {
+                    completed = true;
                     finished = true;
                 }
                 WM_CANCELMODE if msg.hwnd == hwnd => {
@@ -649,6 +687,7 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
                 WM_CAPTURECHANGED if msg.hwnd == hwnd => {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    completed = true;
                     finished = true;
                 }
                 WM_MOUSEMOVE if msg.hwnd == hwnd => {
@@ -676,6 +715,24 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
         }
         if restore {
             apply_drag_rect(hwnd, start_rect);
+            clear_completed_gesture();
+        } else if completed {
+            let final_rect = snap_enum::partner_rect_physical(own_id).unwrap_or(start_rect);
+            let kind = match hit {
+                DragHit::Move => moe_frame::edge_dock::GestureKind::Move,
+                _ => moe_frame::edge_dock::GestureKind::Resize,
+            };
+            record_completed_gesture(ModalGestureOutcome {
+                kind,
+                start_rect,
+                final_rect,
+                source_monitor,
+            });
+            if let Ok(guard) = WAKEUP_CTX.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
         }
         ReleaseCapture();
     }

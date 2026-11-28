@@ -58,6 +58,7 @@ impl eframe::App for FrameApp {
         // 路径（与托盘「退出」同一意图：几何冲刷、清在运行标记、
         // 摘托盘）。普通关闭没有属性，仍走关闭即隐藏，不受影响。
         if super::snap_enum::take_exit_all_request(self.hwnd) {
+            self.suppress_exit_relayout = true;
             tray_intents.push(Intent::ExitRequested);
         }
         while let Ok(event) = self.tray_event_rx.try_recv() {
@@ -110,7 +111,8 @@ impl eframe::App for FrameApp {
         }
         if tray_exit_all {
             // 退出全部（工单 04）：先给全部伙伴发退出请求，各实例走
-            // 自身退出路径；本实例最后退出（同一意图收尾）。
+            // 自身退出路径；本实例最后退出（同一意图收尾），全部跳过补位重排。
+            self.suppress_exit_relayout = true;
             super::snap_enum::exit_all_partners(self.hwnd, ctx.pixels_per_point());
             let effects = self.core.handle(Intent::ExitRequested);
             self.dispatch(&ctx, effects);

@@ -95,6 +95,10 @@ pub(crate) struct FrameApp {
     pub(crate) edge_dock: moe_frame::edge_dock::EdgeDock,
     /// 启动后是否已完成首次可见贴边停靠落位。
     pub(crate) edge_dock_startup_applied: bool,
+    /// 启动首帧首次贴边停靠落位时是否直接排入所在屏队尾（新开相框为 true）。
+    pub(crate) edge_dock_append_on_startup: bool,
+    /// 退出时是否跳过同行补位重排（仅在「退出全部相框」发起或接收时置 true）。
+    pub(crate) suppress_exit_relayout: bool,
     /// 最近一次贴边停靠同步时的物理外框尺寸（宽, 高）：区分自身尺寸
     /// 落地微调与跨进程被动移位，避免被动位移回声。
     pub(crate) last_dock_outer_size: Option<[i32; 2]>,
@@ -241,23 +245,36 @@ impl FrameApp {
                 }
                 Effect::HideFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    if self.edge_dock.is_active() {
+                        self.relayout_edge_dock_excluding_self();
+                    }
+                    self.pending_dock_resize = None;
+                    super::snap_subclass::clear_completed_gesture();
                 }
                 Effect::ShowFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if self.edge_dock.is_active() {
+                        self.edge_dock_append_on_startup = false;
                         self.relayout_edge_dock_own_monitor(
                             ctx,
                             None,
                             moe_frame::edge_dock::DockOrderMode::PreserveOrder,
                         );
                         self.edge_dock_startup_applied = true;
+                        ctx.request_repaint();
                     }
                 }
                 Effect::RaiseFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Effect::Exit => {
+                    if self.edge_dock.is_active()
+                        && !self.suppress_exit_relayout
+                        && self.core.frame_visible()
+                    {
+                        self.relayout_edge_dock_excluding_self();
+                    }
                     // 工单 05：退出前卸载相框窗口的子类化。
                     super::snap_subclass::uninstall(self.hwnd);
                     // 正常退出清除本实例的「在运行」标记（工单 04）：
@@ -408,6 +425,7 @@ impl FrameApp {
         self.edge_dock = target;
         self.sync_effective_window_snap();
         self.pending_dock_resize = None;
+        self.edge_dock_append_on_startup = false;
         self.sync.save_edge_dock(target);
         if self.edge_dock.is_active() {
             self.relayout_edge_dock_all_monitors(
@@ -433,6 +451,7 @@ impl FrameApp {
         self.edge_dock = target;
         self.sync_effective_window_snap();
         self.pending_dock_resize = None;
+        self.edge_dock_append_on_startup = false;
         if self.edge_dock.is_active() {
             self.edge_dock_startup_applied = self.core.frame_visible();
             self.last_dock_outer_size = if self.core.frame_visible() && self.hwnd != 0 {

@@ -41,11 +41,16 @@ pub(crate) fn claim_from_args(directory: &Path) -> io::Result<Option<InstanceCla
     }
 }
 
-/// 级联基点（审查修复 S4）：启动瞬间枚举活伙伴的位置，按库的
-/// 选择规则（编号最大者）定「上一扇已开相框」的当前位置；无活
-/// 伙伴时返回 None，装配层兜底回落盘段口径。
-pub(crate) fn live_cascade_base(directory: &Path) -> Option<[f32; 2]> {
-    cascade_base_position(&snap_enum::startup_partner_positions(directory))
+/// 当前进程是否由自启恢复经 `--instance <编号>` 显式指定拉起。
+pub(crate) fn is_recovered_launch() -> bool {
+    requested_instance_number().is_some()
+}
+
+/// 启动瞬间的活伙伴信息（审查修复 S4）：一次枚举同时返回级联基点与是否存在活伙伴。
+pub(crate) fn startup_partner_summary(directory: &Path) -> (Option<[f32; 2]>, bool) {
+    let partners = snap_enum::startup_partner_positions(directory);
+    let has_live = !partners.is_empty();
+    (cascade_base_position(&partners), has_live)
 }
 
 /// 自启恢复（工单 04，协调者定死口径）：任何 1 号实例启动时都

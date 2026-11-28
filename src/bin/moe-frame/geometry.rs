@@ -6,6 +6,7 @@ impl FrameApp {
     /// 返回本帧发出的内尺寸请求；调用者不能把请求视为已经落地。
     pub(crate) fn update_window_geometry(&mut self, ctx: &egui::Context) -> Option<[f32; 2]> {
         let pixels_per_point = ctx.pixels_per_point();
+        let completed_gesture = super::snap_subclass::take_completed_gesture();
         // 原生移动手势结束（模态循环已退出、主键已抬起）的这一帧：
         // 清手势旗标，让本帧观察的 pointer_down 如实为假，几何机据
         // 此在松手帧做既有重校正。拖动中的窗口吸附已由 WM_MOVING
@@ -146,14 +147,23 @@ impl FrameApp {
         }
         self.execute_geometry_commands(ctx, commands);
         if self.edge_dock.is_active() && self.core.frame_visible() && self.hwnd != 0 {
-            if requested_size.is_some() || !self.edge_dock_startup_applied {
+            if let Some(outcome) = completed_gesture {
+                self.handle_completed_edge_dock_gesture(ctx, outcome, requested_size);
+                self.edge_dock_startup_applied = true;
+                self.edge_dock_append_on_startup = false;
+            } else if requested_size.is_some() || !self.edge_dock_startup_applied {
                 let order = if self.edge_dock_startup_applied {
                     moe_frame::edge_dock::DockOrderMode::PreserveOrder
+                } else if self.edge_dock_append_on_startup {
+                    moe_frame::edge_dock::DockOrderMode::AppendEnd {
+                        appended_id: self.hwnd as u64,
+                    }
                 } else {
                     moe_frame::edge_dock::DockOrderMode::ByPosition
                 };
                 self.relayout_edge_dock_own_monitor(ctx, requested_size, order);
                 self.edge_dock_startup_applied = true;
+                self.edge_dock_append_on_startup = false;
             } else if !observation.pointer_down {
                 if let Some(actual_rect) = super::snap_enum::partner_rect_physical(self.hwnd as u64)
                 {
@@ -234,6 +244,7 @@ impl FrameApp {
                 moe_frame::edge_dock::DockOrderMode::PreserveOrder,
             );
             self.edge_dock_startup_applied = true;
+            self.edge_dock_append_on_startup = false;
         }
     }
 
@@ -385,6 +396,123 @@ impl FrameApp {
         }
         commit_edge_dock_relayout(self.edge_dock, &inputs, &current_rects, order);
     }
+
+    /// 消费正常完成的模态拖动/缩放手势：移动时按落点换序（跨屏时双屏同步重排），
+    /// 缩放时以拖动前矩形保序；随后请求一帧重绘以便几何机观察新坐标并进入防抖落盘。
+    fn handle_completed_edge_dock_gesture(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: super::snap_subclass::ModalGestureOutcome,
+        requested_size: Option<[f32; 2]>,
+    ) {
+        if !self.edge_dock.is_active() || !self.core.frame_visible() || self.hwnd == 0 {
+            return;
+        }
+        let own_id = self.hwnd as u64;
+        let actual_rect =
+            super::snap_enum::partner_rect_physical(own_id).unwrap_or(outcome.final_rect);
+        let Some((target_monitor, target_work_area)) =
+            super::snap_enum::monitor_and_work_area_physical(own_id).or_else(|| {
+                let mon = super::snap_enum::monitor_rect_for_physical_rect(actual_rect)?;
+                let work = super::snap_enum::work_area_for_physical_rect(actual_rect)?;
+                Some((mon, work))
+            })
+        else {
+            return;
+        };
+        let target_rect = self.expected_dock_outer_rect(ctx, actual_rect, requested_size);
+        let pre_size = [
+            actual_rect.width().round() as i32,
+            actual_rect.height().round() as i32,
+        ];
+        let target_size = [
+            target_rect.width().round() as i32,
+            target_rect.height().round() as i32,
+        ];
+        self.last_dock_outer_size = Some(target_size);
+        if requested_size.is_some() && target_size != pre_size {
+            self.pending_dock_resize = Some((pre_size, now_ms(ctx) + 250));
+        } else if requested_size.is_none() {
+            self.pending_dock_resize = None;
+        }
+
+        let source_monitor = outcome.source_monitor.unwrap_or(target_monitor);
+        let app_dir = app_directory();
+        let windows = super::snap_enum::visible_edge_dock_frames(app_dir.as_deref());
+        let mut inputs = Vec::with_capacity(windows.len() + 1);
+        let mut current_rects = Vec::with_capacity(windows.len() + 1);
+        for win in windows {
+            if win.hwnd == own_id {
+                continue;
+            }
+            if !same_monitor_rect(win.monitor, target_monitor)
+                && !same_monitor_rect(win.monitor, source_monitor)
+            {
+                continue;
+            }
+            inputs.push(moe_frame::edge_dock::DockFrameInput {
+                id: win.hwnd,
+                instance_number: win.instance_number,
+                monitor: win.monitor,
+                work_area: win.work_area,
+                rect: win.rect,
+                sort_rect: win.rect,
+            });
+            current_rects.push((win.hwnd, win.rect));
+        }
+        current_rects.push((own_id, actual_rect));
+
+        let gesture = moe_frame::edge_dock::GestureRelayoutInput {
+            dragged_id: own_id,
+            dragged_instance_number: self.instance_number,
+            kind: outcome.kind,
+            cancelled: false,
+            start_rect: outcome.start_rect,
+            final_rect: target_rect,
+            source_monitor,
+            target_monitor,
+            target_work_area,
+        };
+        let placements =
+            moe_frame::edge_dock::plan_gesture_relayout(self.edge_dock, &inputs, gesture);
+        apply_dock_placements(&placements, &current_rects);
+        ctx.request_repaint();
+    }
+
+    /// 排除本窗后立即原子重排同屏剩余可见相框（关闭隐藏与单扇退出前补位）。
+    pub(crate) fn relayout_edge_dock_excluding_self(&self) {
+        if !self.edge_dock.is_active() || self.hwnd == 0 {
+            return;
+        }
+        let own_id = self.hwnd as u64;
+        let Some(own_monitor) = super::snap_enum::monitor_rect_physical(own_id) else {
+            return;
+        };
+        let app_dir = app_directory();
+        let windows = super::snap_enum::visible_edge_dock_frames(app_dir.as_deref());
+        let mut inputs = Vec::with_capacity(windows.len());
+        let mut current_rects = Vec::with_capacity(windows.len());
+        for win in windows {
+            if win.hwnd == own_id || !same_monitor_rect(win.monitor, own_monitor) {
+                continue;
+            }
+            inputs.push(moe_frame::edge_dock::DockFrameInput {
+                id: win.hwnd,
+                instance_number: win.instance_number,
+                monitor: win.monitor,
+                work_area: win.work_area,
+                rect: win.rect,
+                sort_rect: win.rect,
+            });
+            current_rects.push((win.hwnd, win.rect));
+        }
+        commit_edge_dock_relayout(
+            self.edge_dock,
+            &inputs,
+            &current_rects,
+            moe_frame::edge_dock::DockOrderMode::PreserveOrder,
+        );
+    }
 }
 
 fn same_monitor_rect(a: moe_frame::snap::WindowRect, b: moe_frame::snap::WindowRect) -> bool {
@@ -404,8 +532,15 @@ fn commit_edge_dock_relayout(
         return;
     }
     let placements = moe_frame::edge_dock::solve_multi_frame(dock, inputs, order);
+    apply_dock_placements(&placements, current_rects);
+}
+
+fn apply_dock_placements(
+    placements: &[moe_frame::edge_dock::DockPlacement],
+    current_rects: &[(u64, moe_frame::snap::WindowRect)],
+) {
     let moves: Vec<(u64, moe_frame::snap::WindowRect)> = placements
-        .into_iter()
+        .iter()
         .filter_map(|placement| {
             let current = current_rects
                 .iter()

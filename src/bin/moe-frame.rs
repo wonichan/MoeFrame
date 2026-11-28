@@ -351,8 +351,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let instance_number = _instance_claim.number();
     startup_marker("instance-claimed", &format!("instance={instance_number}"));
-    // 级联基点：趁本窗尚未创建，先枚举活伙伴的当前位置（S4）。
-    let live_cascade_base = instance_launch::live_cascade_base(&directory);
+    let is_recovered = instance_launch::is_recovered_launch();
+    // 级联基点与活伙伴存在性：趁本窗尚未创建，单遍枚举活伙伴（S4）。
+    let (live_cascade_base, has_live_partners) =
+        instance_launch::startup_partner_summary(&directory);
     // 启动装配（工单 04 深挖）：配置加载/修复、自启对账与全部初值
     // 翻译归 config_sync，run() 只分发启动包。
     let (mut sync, package) = ConfigSync::startup_for_instance_with_cascade(
@@ -381,6 +383,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let autostart_sync = package.autostart;
     let window = host_init.window.clone();
     let saved_position = host_init.saved_position.map(|p| egui::pos2(p[0], p[1]));
+    let edge_dock_append_on_startup = host_init.edge_dock.is_active()
+        && matches!(
+            moe_frame::edge_dock::startup_order_mode(
+                is_recovered,
+                has_live_partners,
+                instance_number,
+                0,
+            ),
+            moe_frame::edge_dock::DockOrderMode::AppendEnd { .. }
+        );
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MoeFrame")
@@ -506,6 +518,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 window_snap: host_init.window_snap,
                 edge_dock: host_init.edge_dock,
                 edge_dock_startup_applied: false,
+                edge_dock_append_on_startup,
+                suppress_exit_relayout: false,
                 last_dock_outer_size: None,
                 pending_dock_resize: None,
                 move_targets: host_init.move_targets.clone(),
