@@ -56,6 +56,22 @@ MoeFrame 可以同时开多扇相框：再次运行 exe（或点托盘菜单「�
   自启还是手动启动）按各实例段的「在运行」标记恢复上次在运行的全部相框，被恢复
   的相框认领回原编号、回到各自落盘位置；真在运行的编号不会被重复拉起。
 
+## 图片整理与窗口打磨（v0.2.1）
+
+- **右键整理当前图**：有图显示时相框右键菜单新增「移动图片」子菜单与醒目红字
+  「删除图片」（无图隐藏，托盘与快捷键不变）。点「删除图片」免二次确认直接移入
+  Windows 回收站；无论删除还是移动，点击瞬间即锁定当前图并挂起自动轮播，成功后
+  从本次内存图库剔除并立即切下一张（保留随机模式其余本轮进度与原历史；末图回
+  空状态并清续播状态），画面区域底部显示 1.5 秒轻提示，消失后回归静止零重绘。
+- **自定义移动目录**：设置窗「常用移动目录」区块统一管理目录添加、自定义别名编辑、
+  上下排序与删除，全局共享并在多开相框间实时热同步；未填别名自动显示目录名，重名
+  条目自动附带上级目录名消歧；经「选择其他目录…」移动成功后按路径去重自动追加至
+  末尾；遇同名冲突弹出系统三按钮框（覆盖 / 自动重命名 / 取消），跨盘透明支持；
+  目录不存在时不自动创建而报错记日志，原地目录无操作轻提示。设置窗主体支持纵向滚动。
+- **置顶守擂与透明去暗带**：非普通层级在失焦边沿自动重申以保持「置于顶层」；
+  相框窗口关闭 DWM 非客户区渲染、剥离边框样式并覆写全透明清屏色，彻底消除异形相框
+  外轮廓周围的系统投影与深灰暗带。
+
 ## 第一次使用
 
 首次启动（`%APPDATA%\MoeFrame\config.toml` 不存在或没有图库路径）会弹出系统文件夹对话框，
@@ -127,7 +143,7 @@ cargo build --release --bin MoeFrame --locked
 ```
 发布用的 `MoeFrame.exe` 在 Windows 上用 MSVC 按同一命令构建，验收后手动上传到 Releases。
 
-`scripts/check.sh` 是唯一检查入口，CI 跑同一套：
+`scripts/check.sh` 是唯一检查入口，CI 跑同一套（Windows 本机若 `bash` 命中空 WSL，可用 `powershell -File scripts/check.ps1` 自动定位 Git Bash 调起 `check.sh`）：
 
 ```bash
 bash scripts/check.sh   # cargo fmt --check + clippy -D warnings + test --all-targets
@@ -156,16 +172,18 @@ src/library.rs、loading.rs      图库扫描与解码
 src/display.rs、display_data.rs 显示数据与共享帧
 src/transition_ambient.rs       切换动画纯计算（fit/进度/曲线与百叶帘、墨晕、像素）
 src/window_geom.rs              窗口位置/尺寸与 DPI 恢复
+src/dwm_shadow.rs、level_guard.rs、modal_drag.rs、window_probe.rs、window_style.rs
+                                去除系统投影与暗带、置顶守擂、自研模态拖动/缩放与样式观测的纯逻辑
 src/diagnostics.rs              真实文件日志与窗口观测
 src/bin/moe-frame.rs            正式相框入口：main、日志、配置装载
 src/bin/moe-frame/              宿主分模块：app、frame_ui、settings_ui、image_actions、input、geometry、
                                 tray、texture、autostart_store、snap_enum、snap_subclass、instance_launch、
-                                ui_regressions
+                                dwm_shadow、window_probe、window_style、ui_regressions
 src/bin/window-validation/      08 验证程序与 Win32 观测
 src/bin/decode-validation/      09 解码与内存验证程序
 tests/                          输入、配置、轮播与日志的自动测试
-scripts/check.sh                唯一检查入口
+scripts/check.sh、check.ps1     唯一检查入口（及 Windows Git Bash 包装脚本）
 docs/adr/                       已接受的架构决定
-.scratch/v1-exe/                V1 规格、路线图与本轮实施票
+.scratch/                       各专题规格（spec.md）与实施工单（issues/）
 .agents/notes/                  工程决定笔记
 ```
