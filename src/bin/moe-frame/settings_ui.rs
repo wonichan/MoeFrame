@@ -11,12 +11,11 @@ pub(crate) const INTERVAL_PRESETS: [(&str, i64); 6] = [
     ("10 分钟", 600),
     ("30 分钟", 1800),
 ];
-/// 设置窗尺寸（工单 18；V2 相框外观工单 01 加「外观」组后高 700→750，
-/// 工单 02 加内置画框参数块后 750→830，切换动画专题工单 04 在播放组
-/// 加「切换动画」两行单选后 830→910，多实例吸附专题工单 02 在窗尾
-/// 加「窗口吸附」开关一行后 910→940）：
+/// 设置窗尺寸（工单 18 起固定宽 420；图片整理专题工单 03 引入
+/// `ScrollArea::vertical()` 后保持 420 固定宽与 720 常规默认高，
+/// 避免常用移动目录增多后在常规桌面或高缩放屏幕上溢出）：
 /// 建窗与屏幕居中计算共用。
-pub(crate) const SETTINGS_SIZE: [f32; 2] = [420.0, 940.0];
+pub(crate) const SETTINGS_SIZE: [f32; 2] = [420.0, 720.0];
 /// 设置窗的视口标识（工单 18）：全程只有一块。
 pub(crate) fn settings_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("moe-frame-settings")
@@ -60,6 +59,7 @@ impl FrameApp {
             appearance: self.appearance,
             frame: self.frame,
             window_snap: self.window_snap,
+            move_targets: self.move_targets.clone(),
         }
     }
     pub(crate) fn effective_folder_text(&self) -> String {
@@ -177,6 +177,45 @@ impl FrameApp {
                         ctx.copy_text(path.to_string_lossy().into_owned());
                     }
                 }
+                SessionAction::PickMoveTarget => {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("添加常用移动目录")
+                        .pick_folder();
+                    if let Some(folder) = picked {
+                        let path_text = folder.to_string_lossy().into_owned();
+                        if moe_frame::config::append_move_target(
+                            &mut self.move_targets,
+                            &path_text,
+                            None,
+                        ) {
+                            self.sync.save_move_targets(&self.move_targets);
+                        }
+                    }
+                }
+                SessionAction::UpdateMoveTargetAlias { index, alias } => {
+                    if let Some(target) = self.move_targets.get_mut(index) {
+                        target.alias = alias;
+                        self.sync.save_move_targets(&self.move_targets);
+                    }
+                }
+                SessionAction::MoveTargetUp(index) => {
+                    if index > 0 && index < self.move_targets.len() {
+                        self.move_targets.swap(index - 1, index);
+                        self.sync.save_move_targets(&self.move_targets);
+                    }
+                }
+                SessionAction::MoveTargetDown(index) => {
+                    if index + 1 < self.move_targets.len() {
+                        self.move_targets.swap(index, index + 1);
+                        self.sync.save_move_targets(&self.move_targets);
+                    }
+                }
+                SessionAction::RemoveMoveTarget(index) => {
+                    if index < self.move_targets.len() {
+                        self.move_targets.remove(index);
+                        self.sync.save_move_targets(&self.move_targets);
+                    }
+                }
                 SessionAction::CloseWindow => {
                     self.settings_open = false;
                 }
@@ -234,6 +273,7 @@ impl FrameApp {
         let interval_now = self.core.interval_secs();
         let autostart_now = self.autostart.enabled();
         let window_snap_now = self.window_snap;
+        let move_targets_now = self.move_targets.clone();
         let current_showing = match self.core.view() {
             View::Showing(path) => Some(path),
             View::Empty => None,
@@ -253,187 +293,270 @@ impl FrameApp {
             let enter = sctx.input(|input| input.key_pressed(egui::Key::Enter));
             *focused_ref = sctx.input(|input| input.viewport().focused).unwrap_or(true);
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.label("图库文件夹");
-                let path_resp = ui.add(
-                    egui::TextEdit::singleline(session.path_text_mut())
-                        .desired_width(f32::INFINITY),
-                );
-                let (entered, blurred) =
-                    track_draft_field(&path_resp, session.path_focus_mut(), enter);
-                if entered {
-                    session.note_enter(Field::Path);
-                }
-                if blurred {
-                    session.note_blur(Field::Path);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("选择文件夹…").clicked() {
-                        picks_ref.folder_pick = true;
-                    }
-                    if ui.button("重新扫描").clicked() {
-                        picks_ref.rescan = true;
-                    }
-                });
-                ui.separator();
-                ui.label("播放模式");
-                ui.horizontal(|ui| {
-                    if ui
-                        .radio(mode_now == PlaybackMode::Sequential, "顺序")
-                        .clicked()
-                    {
-                        picks_ref.mode = Some(PlaybackMode::Sequential);
-                    }
-                    if ui.radio(mode_now == PlaybackMode::Random, "随机").clicked() {
-                        picks_ref.mode = Some(PlaybackMode::Random);
-                    }
-                });
-                // —— 播放组：切换动画（切换动画专题工单 04）——
-                // 与播放模式、切换间隔同组排布：模式 → 动画 → 间隔，
-                // 间隔块由外观组之后挪到此处，播放三项自此相邻。
-                ui.label("切换动画");
-                ui.horizontal(|ui| {
-                    for (tier, label) in [
-                        (Animation::None, "无"),
-                        (Animation::Curl, "卷页"),
-                        (Animation::Blinds, "百叶帘"),
-                        (Animation::Ink, "墨晕"),
-                    ] {
-                        if ui.radio(animation_now == tier, label).clicked() {
-                            picks_ref.animation = Some(tier);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label("图库文件夹");
+                        let path_resp = ui.add(
+                            egui::TextEdit::singleline(session.path_text_mut())
+                                .desired_width(f32::INFINITY),
+                        );
+                        let (entered, blurred) =
+                            track_draft_field(&path_resp, session.path_focus_mut(), enter);
+                        if entered {
+                            session.note_enter(Field::Path);
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    for (tier, label) in [
-                        (Animation::Card, "抽卡"),
-                        (Animation::Pixel, "像素故障"),
-                        (Animation::Fade, "淡化"),
-                        (Animation::Random, "随机"),
-                    ] {
-                        if ui.radio(animation_now == tier, label).clicked() {
-                            picks_ref.animation = Some(tier);
+                        if blurred {
+                            session.note_blur(Field::Path);
                         }
-                    }
-                });
-                ui.label("切换间隔");
-                for (label, secs) in INTERVAL_PRESETS {
-                    if ui.radio(interval_now == secs, label).clicked() {
-                        picks_ref.interval = Some(secs);
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.label("自定义");
-                    let seconds_resp = ui.add(
-                        egui::TextEdit::singleline(session.seconds_text_mut()).desired_width(110.0),
-                    );
-                    ui.label("秒");
-                    let (entered, blurred) =
-                        track_draft_field(&seconds_resp, session.seconds_focus_mut(), enter);
-                    if entered {
-                        session.note_enter(Field::Seconds);
-                    }
-                    if blurred {
-                        session.note_blur(Field::Seconds);
-                    }
-                });
-                ui.label("外观");
-                ui.horizontal(|ui| {
-                    if ui
-                        .radio(appearance_now == AppearanceMode::Minimal, "极简")
-                        .clicked()
-                    {
-                        picks_ref.appearance = Some(AppearanceMode::Minimal);
-                    }
-                    if ui
-                        .radio(appearance_now == AppearanceMode::Builtin, "内置画框")
-                        .clicked()
-                    {
-                        picks_ref.appearance = Some(AppearanceMode::Builtin);
-                    }
-                    if ui
-                        .radio(appearance_now == AppearanceMode::Custom, "自定义相框图")
-                        .clicked()
-                    {
-                        picks_ref.appearance = Some(AppearanceMode::Custom);
-                    }
-                });
-                // —— 内置画框参数（工单 02）：仅内置模式显示本块 ——
-                if appearance_now == AppearanceMode::Builtin {
-                    ui.horizontal(|ui| {
-                        for (preset, label) in [
-                            (FramePreset::Walnut, "胡桃木"),
-                            (FramePreset::Oak, "原木"),
-                            (FramePreset::Black, "黑"),
-                            (FramePreset::White, "白"),
-                        ] {
-                            if ui.radio(frame_now.preset == preset, label).clicked() {
-                                picks_ref.frame_preset = Some(preset);
+                        ui.horizontal(|ui| {
+                            if ui.button("选择文件夹…").clicked() {
+                                picks_ref.folder_pick = true;
+                            }
+                            if ui.button("重新扫描").clicked() {
+                                picks_ref.rescan = true;
+                            }
+                        });
+                        ui.separator();
+                        ui.label("播放模式");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .radio(mode_now == PlaybackMode::Sequential, "顺序")
+                                .clicked()
+                            {
+                                picks_ref.mode = Some(PlaybackMode::Sequential);
+                            }
+                            if ui.radio(mode_now == PlaybackMode::Random, "随机").clicked() {
+                                picks_ref.mode = Some(PlaybackMode::Random);
+                            }
+                        });
+                        // —— 播放组：切换动画（切换动画专题工单 04）——
+                        // 与播放模式、切换间隔同组排布：模式 → 动画 → 间隔，
+                        // 间隔块由外观组之后挪到此处，播放三项自此相邻。
+                        ui.label("切换动画");
+                        ui.horizontal(|ui| {
+                            for (tier, label) in [
+                                (Animation::None, "无"),
+                                (Animation::Curl, "卷页"),
+                                (Animation::Blinds, "百叶帘"),
+                                (Animation::Ink, "墨晕"),
+                            ] {
+                                if ui.radio(animation_now == tier, label).clicked() {
+                                    picks_ref.animation = Some(tier);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for (tier, label) in [
+                                (Animation::Card, "抽卡"),
+                                (Animation::Pixel, "像素故障"),
+                                (Animation::Fade, "淡化"),
+                                (Animation::Random, "随机"),
+                            ] {
+                                if ui.radio(animation_now == tier, label).clicked() {
+                                    picks_ref.animation = Some(tier);
+                                }
+                            }
+                        });
+                        ui.label("切换间隔");
+                        for (label, secs) in INTERVAL_PRESETS {
+                            if ui.radio(interval_now == secs, label).clicked() {
+                                picks_ref.interval = Some(secs);
                             }
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("框宽");
-                        let mut width = frame_now.frame_width;
-                        if ui
-                            .add(egui::Slider::new(&mut width, 0.0..=MAX_LAYER_WIDTH))
-                            .changed()
-                        {
-                            picks_ref.frame_width = Some(width);
+                        ui.horizontal(|ui| {
+                            ui.label("自定义");
+                            let seconds_resp = ui.add(
+                                egui::TextEdit::singleline(session.seconds_text_mut())
+                                    .desired_width(110.0),
+                            );
+                            ui.label("秒");
+                            let (entered, blurred) = track_draft_field(
+                                &seconds_resp,
+                                session.seconds_focus_mut(),
+                                enter,
+                            );
+                            if entered {
+                                session.note_enter(Field::Seconds);
+                            }
+                            if blurred {
+                                session.note_blur(Field::Seconds);
+                            }
+                        });
+                        ui.label("外观");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .radio(appearance_now == AppearanceMode::Minimal, "极简")
+                                .clicked()
+                            {
+                                picks_ref.appearance = Some(AppearanceMode::Minimal);
+                            }
+                            if ui
+                                .radio(appearance_now == AppearanceMode::Builtin, "内置画框")
+                                .clicked()
+                            {
+                                picks_ref.appearance = Some(AppearanceMode::Builtin);
+                            }
+                            if ui
+                                .radio(appearance_now == AppearanceMode::Custom, "自定义相框图")
+                                .clicked()
+                            {
+                                picks_ref.appearance = Some(AppearanceMode::Custom);
+                            }
+                        });
+                        // —— 内置画框参数（工单 02）：仅内置模式显示本块 ——
+                        if appearance_now == AppearanceMode::Builtin {
+                            ui.horizontal(|ui| {
+                                for (preset, label) in [
+                                    (FramePreset::Walnut, "胡桃木"),
+                                    (FramePreset::Oak, "原木"),
+                                    (FramePreset::Black, "黑"),
+                                    (FramePreset::White, "白"),
+                                ] {
+                                    if ui.radio(frame_now.preset == preset, label).clicked() {
+                                        picks_ref.frame_preset = Some(preset);
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("框宽");
+                                let mut width = frame_now.frame_width;
+                                if ui
+                                    .add(egui::Slider::new(&mut width, 0.0..=MAX_LAYER_WIDTH))
+                                    .changed()
+                                {
+                                    picks_ref.frame_width = Some(width);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("卡纸宽");
+                                let mut width = frame_now.mat_width;
+                                if ui
+                                    .add(egui::Slider::new(&mut width, 0.0..=MAX_LAYER_WIDTH))
+                                    .changed()
+                                {
+                                    picks_ref.mat_width = Some(width);
+                                }
+                            });
+                        }
+                        // —— 内置画框参数块结束 ——
+                        // ---- 自定义相框图（工单 03）：选图与分析状态 ----
+                        if appearance_now == AppearanceMode::Custom {
+                            ui.horizontal(|ui| {
+                                if ui.button("选择相框图…").clicked() {
+                                    picks_ref.frame_art_pick = true;
+                                }
+                                ui.label(frame_art_path_now.as_deref().unwrap_or("未选择"));
+                            });
+                            if let Some(status) = &frame_art_status_now {
+                                ui.label(status.as_str());
+                            }
+                        }
+                        // ---- 自定义相框图区块结束 ----
+                        if current_showing.is_some() {
+                            ui.separator();
+                            ui.label("当前图");
+                            ui.horizontal(|ui| {
+                                if ui.button("打开当前原图").clicked() {
+                                    picks_ref.open_image = true;
+                                }
+                                if ui.button("打开所在文件夹").clicked() {
+                                    picks_ref.open_folder = true;
+                                }
+                                if ui.button("复制图片路径").clicked() {
+                                    picks_ref.copy_path = true;
+                                }
+                            });
+                        }
+                        // ---- 常用移动目录（图片整理专题工单 03）：全局共享 ----
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("常用移动目录");
+                            if ui.button("添加目录…").clicked() {
+                                picks_ref.move_target_pick = true;
+                            }
+                        });
+                        if move_targets_now.is_empty() {
+                            ui.label(
+                                egui::RichText::new("尚未添加常用移动目录")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        } else {
+                            let target_len = move_targets_now.len();
+                            for (index, target) in move_targets_now.iter().enumerate() {
+                                ui.push_id(("move_target_row", &target.path), |ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(alias_text) =
+                                            session.move_target_alias_text_mut(index)
+                                        {
+                                            let alias_resp = ui.add(
+                                                egui::TextEdit::singleline(alias_text)
+                                                    .hint_text("自定义别名（可选）")
+                                                    .desired_width(190.0),
+                                            );
+                                            if let Some(was_focused) =
+                                                session.move_target_alias_focus_mut(index)
+                                            {
+                                                let (entered, blurred) = track_draft_field(
+                                                    &alias_resp,
+                                                    was_focused,
+                                                    enter,
+                                                );
+                                                if entered || blurred {
+                                                    picks_ref.move_target_alias_commit =
+                                                        Some(index);
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(index > 0, egui::Button::new("↑"))
+                                            .on_hover_text("上移")
+                                            .clicked()
+                                        {
+                                            picks_ref.move_target_up = Some(index);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < target_len,
+                                                egui::Button::new("↓"),
+                                            )
+                                            .on_hover_text("下移")
+                                            .clicked()
+                                        {
+                                            picks_ref.move_target_down = Some(index);
+                                        }
+                                        if ui.button("删除").clicked() {
+                                            picks_ref.move_target_remove = Some(index);
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&target.path)
+                                                .small()
+                                                .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&target.path);
+                                });
+                            }
+                        }
+                        // ---- 常用移动目录区块结束 ----
+                        ui.separator();
+                        if ui.button("恢复默认位置与大小").clicked() {
+                            picks_ref.restore_default = true;
+                        }
+                        ui.separator();
+                        let mut autostart_checked = autostart_now;
+                        if ui.checkbox(&mut autostart_checked, "开机自启").clicked() {
+                            picks_ref.autostart = Some(autostart_checked);
+                        }
+                        let mut window_snap_checked = window_snap_now;
+                        if ui.checkbox(&mut window_snap_checked, "窗口吸附").clicked() {
+                            picks_ref.window_snap = Some(window_snap_checked);
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("卡纸宽");
-                        let mut width = frame_now.mat_width;
-                        if ui
-                            .add(egui::Slider::new(&mut width, 0.0..=MAX_LAYER_WIDTH))
-                            .changed()
-                        {
-                            picks_ref.mat_width = Some(width);
-                        }
-                    });
-                }
-                // —— 内置画框参数块结束 ——
-                // ---- 自定义相框图（工单 03）：选图与分析状态 ----
-                if appearance_now == AppearanceMode::Custom {
-                    ui.horizontal(|ui| {
-                        if ui.button("选择相框图…").clicked() {
-                            picks_ref.frame_art_pick = true;
-                        }
-                        ui.label(frame_art_path_now.as_deref().unwrap_or("未选择"));
-                    });
-                    if let Some(status) = &frame_art_status_now {
-                        ui.label(status.as_str());
-                    }
-                }
-                // ---- 自定义相框图区块结束 ----
-                if current_showing.is_some() {
-                    ui.separator();
-                    ui.label("当前图");
-                    ui.horizontal(|ui| {
-                        if ui.button("打开当前原图").clicked() {
-                            picks_ref.open_image = true;
-                        }
-                        if ui.button("打开所在文件夹").clicked() {
-                            picks_ref.open_folder = true;
-                        }
-                        if ui.button("复制图片路径").clicked() {
-                            picks_ref.copy_path = true;
-                        }
-                    });
-                }
-                ui.separator();
-                if ui.button("恢复默认位置与大小").clicked() {
-                    picks_ref.restore_default = true;
-                }
-                ui.separator();
-                let mut autostart_checked = autostart_now;
-                if ui.checkbox(&mut autostart_checked, "开机自启").clicked() {
-                    picks_ref.autostart = Some(autostart_checked);
-                }
-                let mut window_snap_checked = window_snap_now;
-                if ui.checkbox(&mut window_snap_checked, "窗口吸附").clicked() {
-                    picks_ref.window_snap = Some(window_snap_checked);
-                }
             });
         });
         let actions = self.session.end_frame(picks, viewport_focused_now);

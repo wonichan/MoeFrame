@@ -7,7 +7,7 @@ mod common;
 
 use common::{IdentityRng, ZeroRng};
 use moe_frame::config::PlaybackMode;
-use moe_frame::playlist::{Direction, Landing, LandingKind, Playlist, RescanPlan};
+use moe_frame::playlist::{Direction, Landing, LandingKind, Playlist, RemovePlan, RescanPlan};
 use std::path::PathBuf;
 
 fn paths(names: &[&str]) -> Vec<PathBuf> {
@@ -627,4 +627,155 @@ fn rescan_preserves_the_relative_order_of_surviving_unseen_paths() {
         .collect();
     assert_eq!(survivors_before, survivors_after);
     assert!(bag_after.contains(&p("f.jpg")));
+}
+
+// ---------- 右键图片整理：剔除单张已移走图片 ----------
+
+#[test]
+fn removing_the_current_image_in_sequential_mode_returns_the_natural_successor() {
+    let mut list = seq_list(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    land_fresh(&mut list, "a.jpg");
+    land_fresh(&mut list, "b.jpg");
+
+    assert_eq!(
+        list.remove(&p("b.jpg")),
+        RemovePlan::NeedReplacement {
+            candidates: paths(&["c.jpg", "d.jpg", "a.jpg"]),
+        }
+    );
+    assert_eq!(list.current_path(), None);
+    assert!(!list.contains(&p("b.jpg")));
+    // 本轮进度只剔除 b，保留 a；历史原样保留。
+    assert_eq!(list.resume_snapshot().seen, paths(&["a.jpg"]));
+    assert_eq!(list.resume_snapshot().history, paths(&["a.jpg", "b.jpg"]));
+
+    // 移除自然序末尾的图：后继绕回到开头。
+    land_fresh(&mut list, "d.jpg");
+    assert_eq!(
+        list.remove(&p("d.jpg")),
+        RemovePlan::NeedReplacement {
+            candidates: paths(&["a.jpg", "c.jpg"]),
+        }
+    );
+}
+
+#[test]
+fn removing_the_current_image_in_random_mode_preserves_remaining_round_progress() {
+    let mut list = random_list(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    land_fresh(&mut list, "a.jpg");
+    land_fresh(&mut list, "b.jpg");
+    // 提前备好洗牌袋，验证移除只剔除目标并保留其余未看与已看进度。
+    let _ = list.preload_target();
+
+    assert_eq!(
+        list.remove(&p("b.jpg")),
+        RemovePlan::NeedReplacement {
+            candidates: paths(&["c.jpg", "d.jpg"]),
+        }
+    );
+    assert_eq!(list.current_path(), None);
+    // ADR-0002：不清空随机模式其余本轮进度（a 仍算已看），历史原样保留。
+    assert_eq!(list.resume_snapshot().seen, paths(&["a.jpg"]));
+    assert_eq!(list.resume_snapshot().history, paths(&["a.jpg", "b.jpg"]));
+
+    // 替代图 c 落位后，a 与 c 都在本轮进度中；回看历史自动跳过已移除的 b。
+    land_fresh(&mut list, "c.jpg");
+    assert_eq!(list.resume_snapshot().seen, paths(&["a.jpg", "c.jpg"]));
+    assert_eq!(
+        list.plan_navigation(Direction::Prev)
+            .expect("plan")
+            .candidates,
+        paths(&["a.jpg"])
+    );
+}
+
+#[test]
+fn removing_the_current_image_at_end_of_random_round_rolls_over_cleanly() {
+    // 场景 1：仅剩 1 张且已在本轮看过，移除当前图后仍能产出该唯一剩余图作为候选。
+    let mut two = random_list(&["a.jpg", "b.jpg"]);
+    land_fresh(&mut two, "a.jpg");
+    land_fresh(&mut two, "b.jpg");
+    assert_eq!(
+        two.remove(&p("b.jpg")),
+        RemovePlan::NeedReplacement {
+            candidates: paths(&["a.jpg"]),
+        }
+    );
+    land_fresh(&mut two, "a.jpg");
+    assert_eq!(two.current_path(), Some(&p("a.jpg")));
+    assert_eq!(two.plan_navigation(Direction::Next), None);
+
+    // 场景 2：全看完且已触发 rollover_pending 备袋，回看到中间图并移除它时，
+    // 新一轮候选须包含全部剩余图（不得丢失原当前图 c）。
+    let mut three = random_list(&["a.jpg", "b.jpg", "c.jpg"]);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        land_fresh(&mut three, name);
+    }
+    let _ = three.preload_target();
+    let back = three.plan_navigation(Direction::Prev).expect("back");
+    assert!(three.land(back.landing, &p("b.jpg")));
+    let RemovePlan::NeedReplacement { mut candidates } = three.remove(&p("b.jpg")) else {
+        panic!("应产出替代候选");
+    };
+    candidates.sort();
+    assert_eq!(candidates, paths(&["a.jpg", "c.jpg"]));
+}
+
+#[test]
+fn removing_the_last_image_returns_empty_library() {
+    let mut list = random_list(&["only.jpg"]);
+    land_fresh(&mut list, "only.jpg");
+    assert_eq!(list.remove(&p("only.jpg")), RemovePlan::EmptyLibrary);
+    assert!(list.is_empty());
+    assert_eq!(list.current_path(), None);
+    assert!(list.resume_snapshot().seen.is_empty());
+    assert_eq!(list.plan_navigation(Direction::Next), None);
+}
+
+#[test]
+fn removing_a_non_current_or_unknown_path_keeps_current_intact() {
+    let mut list = seq_list(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    land_fresh(&mut list, "a.jpg");
+    land_fresh(&mut list, "c.jpg");
+
+    // 未知路径：无副作用。
+    assert_eq!(list.remove(&p("unknown.jpg")), RemovePlan::NotFound);
+    assert_eq!(list.len(), 4);
+    assert_eq!(list.current_path(), Some(&p("c.jpg")));
+
+    // 移除位于当前图之前的路径：当前图下标同步前移，仍指向 c.jpg。
+    assert_eq!(list.remove(&p("a.jpg")), RemovePlan::CurrentSurvived);
+    assert_eq!(list.current_path(), Some(&p("c.jpg")));
+    assert!(!list.contains(&p("a.jpg")));
+    assert_eq!(list.resume_snapshot().seen, paths(&["c.jpg"]));
+    assert_eq!(list.resume_snapshot().history, paths(&["a.jpg", "c.jpg"]));
+
+    // 移除位于当前图之后的路径：当前图保持 c.jpg。
+    assert_eq!(list.remove(&p("d.jpg")), RemovePlan::CurrentSurvived);
+    assert_eq!(list.current_path(), Some(&p("c.jpg")));
+    assert_eq!(list.len(), 2);
+}
+
+#[test]
+fn removing_current_while_walking_back_in_history_keeps_other_seen_and_draws_unseen() {
+    let mut list = random_list(&["a.jpg", "b.jpg", "c.jpg"]);
+    land_fresh(&mut list, "a.jpg");
+    land_fresh(&mut list, "b.jpg");
+    let back = list.plan_navigation(Direction::Prev).expect("back");
+    assert!(list.land(back.landing, &p("a.jpg")));
+
+    assert_eq!(
+        list.remove(&p("a.jpg")),
+        RemovePlan::NeedReplacement {
+            candidates: paths(&["c.jpg"]),
+        }
+    );
+    assert_eq!(list.resume_snapshot().seen, paths(&["b.jpg"]));
+    land_fresh(&mut list, "c.jpg");
+    assert_eq!(
+        list.plan_navigation(Direction::Prev)
+            .expect("back")
+            .candidates,
+        paths(&["b.jpg"])
+    );
 }

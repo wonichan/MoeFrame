@@ -159,6 +159,8 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
         autostart_store: super::RegAutostartStore,
         appearance: host.appearance,
         window_snap: host.window_snap,
+        move_targets: host.move_targets.clone(),
+        toast: None,
         snap_detach_available: false,
         snap_anchor: Vec::new(),
         solo_drag: false,
@@ -179,6 +181,25 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
 fn run_app_frame(app: &mut super::FrameApp, ctx: &Context, events: Vec<Event>) -> egui::FullOutput {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+    });
+    output.textures_delta.clear();
+    output
+}
+
+fn run_app_frame_at(
+    app: &mut super::FrameApp,
+    ctx: &Context,
+    time_secs: f64,
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+        time: Some(time_secs),
         events,
         ..Default::default()
     };
@@ -524,5 +545,143 @@ fn the_frame_clear_color_is_fully_transparent() {
     let (app, temp) = test_app("clear-color");
     let via_trait = <super::FrameApp as eframe::App>::clear_color(&app, &egui::Visuals::default());
     assert_eq!(via_trait, [0.0; 4]);
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn context_menu_hides_image_actions_when_empty_and_shows_formatted_move_submenu_when_showing() {
+    // 无图空状态：右键菜单隐藏「移动图片」和「删除图片」，保留常规项。
+    let (mut empty_app, empty_temp) = test_app("image-actions-empty");
+    let empty_ctx = Context::default();
+    let empty_menu = open_context_menu(&mut empty_app, &empty_ctx);
+    assert!(painted_text_center(&empty_menu, "移动图片").is_none());
+    assert!(painted_text_center(&empty_menu, "删除图片").is_none());
+    assert!(painted_text_center(&empty_menu, "设置").is_some());
+    assert!(painted_text_center(&empty_menu, "退出").is_some());
+    let _ = std::fs::remove_dir_all(empty_temp);
+
+    // 有图显示状态：右键菜单出现「移动图片」和「删除图片」，展开子菜单显示
+    // 自定义别名、无别名目录名、重名附父目录消歧及底部固定「选择其他目录…」。
+    let (mut app, temp) = test_app("image-actions-showing");
+    let ctx = Context::default();
+    let current = temp.join("images/current.png");
+    let other = temp.join("images/other.png");
+    app.core.handle(moe_frame::app_core::Intent::FolderPicked(
+        temp.join("images"),
+    ));
+    app.core
+        .handle(moe_frame::app_core::Intent::ScanCompleted(vec![
+            current.clone(),
+            other,
+        ]));
+    app.core.handle(moe_frame::app_core::Intent::LoadCompleted {
+        shown: Some(current),
+        now_ms: 0,
+    });
+    app.move_targets = vec![
+        moe_frame::config::MoveTarget {
+            path: r"D:\Pics\Anime".to_owned(),
+            alias: Some("二次元精选".to_owned()),
+        },
+        moe_frame::config::MoveTarget {
+            path: r"E:\Wallpapers".to_owned(),
+            alias: None,
+        },
+        moe_frame::config::MoveTarget {
+            path: r"D:\Work\Fav".to_owned(),
+            alias: None,
+        },
+        moe_frame::config::MoveTarget {
+            path: r"E:\Personal\Fav".to_owned(),
+            alias: None,
+        },
+    ];
+
+    let opened = open_context_menu(&mut app, &ctx);
+    let move_pos = painted_text_center(&opened, "移动图片")
+        .expect("showing frame context menu must display 移动图片");
+    assert!(
+        painted_text_center(&opened, "删除图片").is_some(),
+        "showing frame context menu must display 删除图片"
+    );
+
+    // 悬停并推进时间展开「移动图片」子菜单，校验全部条目与消歧文案。
+    run_app_frame_at(&mut app, &ctx, 1.0, vec![Event::PointerMoved(move_pos)]);
+    run_app_frame_at(&mut app, &ctx, 1.5, vec![Event::PointerMoved(move_pos)]);
+    let submenu = run_app_frame_at(&mut app, &ctx, 2.0, Vec::new());
+    assert!(painted_text_center(&submenu, "二次元精选").is_some());
+    assert!(painted_text_center(&submenu, "Wallpapers").is_some());
+    assert!(painted_text_center(&submenu, "Work / Fav").is_some());
+    assert!(painted_text_center(&submenu, "Personal / Fav").is_some());
+    assert!(painted_text_center(&submenu, "选择其他目录…").is_some());
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn toast_is_painted_within_lifetime_and_cleared_after_expiry() {
+    for (tag, appearance) in [
+        ("toast-builtin", moe_frame::config::AppearanceMode::Builtin),
+        ("toast-minimal", moe_frame::config::AppearanceMode::Minimal),
+    ] {
+        let (mut app, temp) = test_app(tag);
+        let ctx = Context::default();
+        app.appearance = appearance;
+        app.show_toast("已移入回收站", 10_000);
+
+        let visible = run_app_frame_at(&mut app, &ctx, 10.5, Vec::new());
+        assert!(
+            painted_text_center(&visible, "已移入回收站").is_some(),
+            "{tag}: toast should be painted while active"
+        );
+        assert!(app.toast.is_some());
+
+        let still_visible = run_app_frame_at(&mut app, &ctx, 11.4, Vec::new());
+        assert!(
+            painted_text_center(&still_visible, "已移入回收站").is_some(),
+            "{tag}: toast should stay painted just before 1.5s expiry"
+        );
+
+        let expired = run_app_frame_at(&mut app, &ctx, 11.5, Vec::new());
+        assert!(
+            painted_text_center(&expired, "已移入回收站").is_none(),
+            "{tag}: toast must disappear once 1.5s deadline is reached"
+        );
+        assert!(app.toast.is_none());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+}
+
+#[test]
+fn apply_image_removed_clears_state_when_last_image_is_removed() {
+    let (mut app, temp) = test_app("image-removed-last");
+    let ctx = Context::default();
+    let only = temp.join("images/only.png");
+    app.core.handle(moe_frame::app_core::Intent::FolderPicked(
+        temp.join("images"),
+    ));
+    app.core
+        .handle(moe_frame::app_core::Intent::ScanCompleted(vec![
+            only.clone()
+        ]));
+    app.core.handle(moe_frame::app_core::Intent::LoadCompleted {
+        shown: Some(only.clone()),
+        now_ms: 0,
+    });
+    let seq = app
+        .pipeline
+        .begin_load(moe_frame::loading::DisplayMode::Fit, [400, 300]);
+    assert_eq!(
+        app.pipeline.nav_reply(seq, Some(&only)),
+        moe_frame::display_data::NavDecision::Accept
+    );
+    app.pipeline.promote_incoming();
+
+    app.apply_image_removed(&ctx, only);
+    assert_eq!(app.core.view(), moe_frame::app_core::View::Empty);
+    assert!(app.texture.is_none());
+    assert!(app.incoming.is_none());
+    assert!(app.transition.is_none());
+    assert!(app.held_autoplay.is_none());
+    assert!(app.pipeline.current_key().is_none());
     let _ = std::fs::remove_dir_all(temp);
 }

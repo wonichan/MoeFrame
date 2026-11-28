@@ -136,15 +136,33 @@ fn main() {
     );
     emit("DEPENDENCIES", &versions.join(", "));
 
-    // 应用图标（.scratch/app-icon 工单 01）：仅 Windows 宿主把
-    // assets/icon.ico 编入 exe 资源；失败只警告不中断——图标是
-    // 外观项，不该挡住构建。交叉检查等非 Windows 宿主直接跳过。
+    // 应用图标与 ComCtl32 v6 manifest：仅 Windows 目标编入 exe 资源。
+    // ComCtl32 v6 manifest 为 TaskDialogIndirect 运行时绑定所必需（无此
+    // manifest 时进程会在启动瞬间因找不到 comctl32 入口点崩溃）；不声明
+    // <dpiAware>，以免干扰 winit 的运行时 DPI 感知。编译失败须显式中断。
     #[cfg(windows)]
     {
+        const COMCTL_V6_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon("assets/icon.ico");
-        if let Err(error) = resource.compile() {
-            println!("cargo:warning=应用图标资源编译失败，已跳过: {error}");
-        }
+        resource.set_manifest(COMCTL_V6_MANIFEST);
+        resource
+            .compile()
+            .expect("编译 Windows 图标与 ComCtl32 v6 manifest 资源失败");
     }
 }

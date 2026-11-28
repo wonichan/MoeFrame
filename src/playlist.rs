@@ -14,7 +14,10 @@ use crate::{
     config::PlaybackMode,
     library::{natural_successor_index, rotation_from},
 };
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 /// 历史保留上限（父规格 §3）。
 pub const HISTORY_LIMIT: usize = 512;
@@ -112,6 +115,19 @@ pub enum RescanPlan {
     EmptyLibrary,
     Survived,
     Missing { candidates: Vec<PathBuf> },
+}
+
+/// 从内存图库剔除单张已移走图片的结果（删除/移动当前图用）：
+/// - `NotFound`：路径不在当前图库中，状态保持不变。
+/// - `EmptyLibrary`：图库已无剩余图片，应回到无图空状态并清空续播状态。
+/// - `CurrentSurvived`：被剔除的不是当前显示图，当前图保持不受打断。
+/// - `NeedReplacement`：当前显示图已被剔除且图库仍有剩余，按播放模式给出下一张候选。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovePlan {
+    NotFound,
+    EmptyLibrary,
+    CurrentSurvived,
+    NeedReplacement { candidates: Vec<PathBuf> },
 }
 
 /// 续播状态的只读快照（工单 13 落盘用）：当前图、本轮进度（自然序）、
@@ -218,6 +234,10 @@ impl Playlist {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.items.iter().any(|item| item.as_path() == path)
     }
 
     pub fn mode(&self) -> PlaybackMode {
@@ -358,6 +378,61 @@ impl Playlist {
         }
         RescanPlan::Missing {
             candidates: self.missing_candidates(old_current.as_ref()),
+        }
+    }
+
+    /// 从本次内存图库、洗牌袋与本轮进度中剔除单张已从磁盘移走的图片。
+    ///
+    /// 遵守 ADR-0002：不清空随机模式其余本轮进度，历史记录原样保留（回看时自动跳过
+    /// 已不在图库的路径）。若剔除的是当前显示图，顺序模式返回被移除路径的自然序后继
+    /// 轮转，随机模式从剩余未看图片抽取（若剩余图均已看过则备新一轮袋）；若图库已空
+    /// 则返回 `RemovePlan::EmptyLibrary`。
+    pub fn remove(&mut self, path: &Path) -> RemovePlan {
+        let Some(removed_index) = self.items.iter().position(|item| item.as_path() == path) else {
+            return RemovePlan::NotFound;
+        };
+        let was_current = self.current == Some(removed_index);
+        let removed_path = self.items.remove(removed_index);
+        self.seen.remove(path);
+        if self.restore_current.as_deref() == Some(path) {
+            self.restore_current = None;
+        }
+        if self.declared_current.as_deref() == Some(path) {
+            self.declared_current = None;
+        }
+        // 新一轮待提交袋排除了当时当前图，图库变化后作废，待下次 ensure_bag 按最新图库重算。
+        if self.rollover_pending {
+            self.bag.clear();
+            self.rollover_pending = false;
+        } else {
+            self.bag.retain(|candidate| candidate.as_path() != path);
+        }
+
+        if was_current {
+            self.current = None;
+            self.history_cursor = None;
+            self.restore_current = None;
+            self.declared_current = None;
+        } else if let Some(current) = self.current {
+            if removed_index < current {
+                self.current = Some(current - 1);
+            }
+        }
+
+        if self.items.is_empty() {
+            self.current = None;
+            self.bag.clear();
+            self.rollover_pending = false;
+            self.history_cursor = None;
+            return RemovePlan::EmptyLibrary;
+        }
+
+        if !was_current {
+            return RemovePlan::CurrentSurvived;
+        }
+
+        RemovePlan::NeedReplacement {
+            candidates: self.missing_candidates(Some(&removed_path)),
         }
     }
 
@@ -555,8 +630,11 @@ impl Playlist {
             .filter(|path| !self.seen.contains(*path) && Some(*path) != current.as_ref())
             .cloned()
             .collect();
-        if unseen.is_empty() && self.items.len() >= 2 {
-            // 当前图库全部看完：备新一轮的袋，只标记待提交，不动本轮进度。
+        if unseen.is_empty()
+            && (self.items.len() >= 2 || (self.current.is_none() && !self.items.is_empty()))
+        {
+            // 当前图库全部看完（含移除当前图后仅剩唯一已看图的情形）：
+            // 备新一轮的袋，只标记待提交，不动本轮进度。
             self.rollover_pending = true;
             unseen = self
                 .items

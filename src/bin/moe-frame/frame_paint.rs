@@ -601,5 +601,7 @@ impl FrameApp {
             egui::Stroke::new(1.0, egui::Color32::from_black_alpha(INNER_EDGE_ALPHA)),
             egui::StrokeKind::Inside,
         );
+        // 底部短暂轻提示（图片整理专题工单 01/02）：严格落在画面区域内。
+        self.paint_toast(painter, image_rect);
     }
 }

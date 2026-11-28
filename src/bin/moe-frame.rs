@@ -34,6 +34,9 @@ mod frame_ui;
 #[path = "moe-frame/geometry.rs"]
 mod geometry;
 #[cfg(windows)]
+#[path = "moe-frame/image_actions.rs"]
+mod image_actions;
+#[cfg(windows)]
 #[path = "moe-frame/input.rs"]
 mod input;
 #[cfg(windows)]
@@ -73,7 +76,10 @@ use eframe::egui;
 use moe_frame::{
     app_core::{ConcreteAnimation, Effect, FrameCore, Intent, View},
     autostart::{autostart_command, AutostartStore, AutostartSync, RUN_KEY_PATH, RUN_VALUE_NAME},
-    config::{Animation, AppearanceMode, BuiltinFrame, FramePreset, PlaybackMode, MAX_LAYER_WIDTH},
+    config::{
+        Animation, AppearanceMode, BuiltinFrame, FramePreset, MoveTarget, PlaybackMode,
+        MAX_LAYER_WIDTH,
+    },
     config_sync::ConfigSync,
     display_data::{DisplayKey, DisplayPipeline, NavDecision, Observation, RefreshDecision},
     frame_art::FrameArtAnalysis,
@@ -490,6 +496,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 autostart_store: RegAutostartStore,
                 appearance: host_init.appearance,
                 window_snap: host_init.window_snap,
+                move_targets: host_init.move_targets.clone(),
+                toast: None,
                 snap_detach_available: false,
                 snap_anchor: Vec::new(),
                 solo_drag: false,

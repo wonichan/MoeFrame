@@ -22,7 +22,10 @@
 use crate::{
     app_core::{CoreArgs, ResumeData},
     autostart::{AutostartStore, AutostartSync},
-    config::{Animation, AppearanceMode, BuiltinFrame, ConfigStore, PlaybackMode, WindowConfig},
+    config::{
+        Animation, AppearanceMode, BuiltinFrame, ConfigStore, MoveTarget, PlaybackMode,
+        WindowConfig,
+    },
     instance::initial_position,
 };
 use std::{
@@ -58,6 +61,10 @@ pub struct HostInit {
     /// 设置窗切换经 save_window_snap 写回；判定逻辑只读本进程这份
     /// 启动值与自身切换（跨实例实时同步归工单 04）。
     pub window_snap: bool,
+    /// 常用移动目录列表（图片整理专题工单 02）：全局共享，宿主持有
+    /// 当前值，设置窗增删改排序及右键「选择其他目录…」自动追加后经
+    /// save_move_targets 写回，多实例经 global_sync 只读热同步。
+    pub move_targets: Vec<MoveTarget>,
 }
 
 /// 启动包：run() 拿到后只分发，不再逐字段翻译配置。
@@ -176,6 +183,7 @@ impl ConfigSync {
             window,
             instance_number,
             window_snap: config.general.window_snap,
+            move_targets: config.move_targets.clone(),
         };
         (
             sync,
@@ -262,6 +270,13 @@ impl ConfigSync {
         let text = path.map(|path| path.to_string_lossy().into_owned());
         let result = self.store.set_frame_art_path(text.as_deref());
         self.note_write_result("frame_art", result);
+    }
+
+    /// 常用移动目录写回（图片整理专题工单 02）：只改全局段的
+    /// `[[move_targets]]`，走既有写入纪律与统一失败写日志口径。
+    pub fn save_move_targets(&mut self, targets: &[MoveTarget]) {
+        let result = self.store.set_move_targets(targets);
+        self.note_write_result("move_targets", result);
     }
 
     // ---- 多实例收口（工单 04）：在运行标记、全局同步与恢复裁决 ----

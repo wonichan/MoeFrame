@@ -41,7 +41,7 @@ winreg = "=0.55.0"
 # 以及工单 09 的进程内存采样（GetProcessMemoryInfo）；其后吸附子类化、置顶守擂自检与窗口投影
 # 工单 01 的 Dwm 调用同走 windows-sys。
 raw-window-handle = "=0.6.2"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Wdk_System_SystemServices"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Wdk_System_SystemServices"] }
 
 # exe 资源图标嵌入（build.rs 使用）：仅 Windows 目标的构建依赖，
 # 运行时零成本；图标是外观项，不值得为它引入运行时依赖。

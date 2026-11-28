@@ -22,6 +22,14 @@ impl eframe::App for FrameApp {
         self.drain_replies(&ctx);
         self.update_geometry_and_autoplay(&ctx, resizing);
         let now = now_ms(&ctx);
+        // 轻提示到期自动清除（图片整理专题工单 01/02），清除后回归静止零重绘基线。
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| now >= toast.until_ms)
+        {
+            self.toast = None;
+        }
         // 全局同步轮询（工单 04）：只在本帧（既有调度唤醒的帧）顺手
         // stat 一次配置修改时间，不新增唤醒——静止零重绘口径不变，
         // 多实例时由工单 03 的跟随心跳帧承载，延迟约一个心跳周期。
@@ -120,6 +128,7 @@ impl eframe::App for FrameApp {
         let mut menu_intent: Option<Intent> = None;
         let mut menu_settings = false;
         let mut menu_detach = false;
+        let mut menu_image_action: Option<image_actions::MenuImageAction> = None;
         // 窗口永远透明创建（V2 相框外观专题工单 01）：画哪一层、
         // 面板铺不铺底、空状态提示怎么落，由布局接缝的绘制计划
         // 一次裁决（frame_layout::paint_plan，工单 04）——极简靠
@@ -222,13 +231,31 @@ impl eframe::App for FrameApp {
                         }
                     }
                 }
+                // 极简与自定义相框图外观的底部短暂轻提示：严格绘制并裁剪在 image_rect 内。
+                self.paint_toast(painter, image_rect);
             });
         let playing = self.core.is_playing();
-        // 相框右键菜单的最终形态（工单 04 定死，守菜单瘦身口径——
-        // 本专题只加「脱离吸附组」一项）：上一张 / 下一张 / 播放·暂
-        // 停 / 脱离吸附组（仅当本窗有基座属性或有直接从属指向本
-        // 窗时出现，审查修复 F5）/ 置于顶层 / 置于底层 / 设置 /
-        // 退出，共 7 项、无属性关系时 6 项（脱离项不出现）。
+        let showing_path = match self.core.view() {
+            View::Showing(path) => Some(path),
+            View::Empty => None,
+        };
+        let move_target_refs: Vec<moe_frame::image_ops::MoveTargetRef<'_>> = self
+            .move_targets
+            .iter()
+            .map(|target| {
+                moe_frame::image_ops::MoveTargetRef::new(&target.path, target.alias.as_deref())
+            })
+            .collect();
+        let move_target_labels = moe_frame::image_ops::format_move_target_labels(&move_target_refs);
+        let move_targets_snapshot: Vec<(PathBuf, String)> = self
+            .move_targets
+            .iter()
+            .zip(move_target_labels)
+            .map(|(target, label)| (PathBuf::from(&target.path), label))
+            .collect();
+        // 相框右键菜单（多实例吸附工单 04 + 图片整理专题工单 01/02）：
+        // 有图时在「暂停 / 播放」之后用分隔线包夹显示「移动图片」子菜单与醒目红色
+        // 「删除图片」；无图空状态隐藏这两项及多余分隔线。
         // 「退出」只退本实例，与托盘「退出全部相框」分工。
         panel
             .response
@@ -245,6 +272,41 @@ impl eframe::App for FrameApp {
                 if ui.button(if playing { "暂停" } else { "播放" }).clicked() {
                     menu_intent = Some(Intent::PlayPauseToggled { now_ms: now });
                     ui.close();
+                }
+                if let Some(current_path) = &showing_path {
+                    ui.separator();
+                    ui.menu_button("移动图片", |ui| {
+                        for (target_dir, label) in &move_targets_snapshot {
+                            if ui.button(label.as_str()).clicked() {
+                                menu_image_action =
+                                    Some(image_actions::MenuImageAction::MoveToSaved {
+                                        path: current_path.clone(),
+                                        target_dir: target_dir.clone(),
+                                        target_label: label.clone(),
+                                    });
+                                ui.close();
+                            }
+                        }
+                        if !move_targets_snapshot.is_empty() {
+                            ui.separator();
+                        }
+                        if ui.button("选择其他目录…").clicked() {
+                            menu_image_action =
+                                Some(image_actions::MenuImageAction::MoveToPicked {
+                                    path: current_path.clone(),
+                                });
+                            ui.close();
+                        }
+                    });
+                    let delete_label =
+                        egui::RichText::new("删除图片").color(egui::Color32::from_rgb(220, 68, 68));
+                    if ui.button(delete_label).clicked() {
+                        menu_image_action = Some(image_actions::MenuImageAction::Delete {
+                            path: current_path.clone(),
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
                 }
                 // 脱离吸附组（工单 06，审查修复 F5 改定）：出现
                 // 条件为「本窗有基座属性，或有直接从属指向本
@@ -349,6 +411,9 @@ impl eframe::App for FrameApp {
             let effects = self.core.handle(intent);
             self.dispatch(&ctx, effects);
         }
+        if let Some(action) = menu_image_action {
+            self.execute_menu_image_action(&ctx, action, now);
+        }
         if menu_settings {
             self.request_settings(&ctx);
         }
@@ -396,6 +461,7 @@ impl eframe::App for FrameApp {
             self.geometry
                 .settle_deadline_secs()
                 .map(|secs| (secs.max(0.0) * 1000.0) as u64),
+            self.toast.as_ref().map(|toast| toast.until_ms),
             self.core.next_deadline_ms(),
             now,
         ) {
@@ -456,9 +522,9 @@ fn topmost_mark(hwnd: isize) -> moe_frame::level_guard::TopmostMark {
 
 /// 帧尾的下一帧唤醒裁决（纯函数，回归测试钉住），优先级从高到低：
 /// 隐藏低频心跳 → 导航加载轮询 → 转场动画帧（≤16ms，截止已过为
-/// 0）→ 治愈保活 → 几何落盘结算与轮播截止取更早者；都不命中则
-/// 不唤醒（None），避免空转重绘。工单 06 起本裁决不再含任何
-/// 吸附轮询间隔——轮询跟随已整段拆除，静止零重绘回到基线。
+/// 0）→ 治愈保活 → 几何落盘结算、轻提示到期与轮播截止取更早者；
+/// 都不命中则不唤醒（None），避免空转重绘。工单 06 起本裁决不再含
+/// 任何吸附轮询间隔——轮询跟随已整段拆除，静止零重绘回到基线。
 // 参数即裁决的全部输入事实，逐项平铺便于回归测试逐项钉住。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_frame_delay(
@@ -467,6 +533,7 @@ pub(crate) fn next_frame_delay(
     heal_repaint_until_ms: u64,
     transition_deadline_ms: Option<u64>,
     geom_settle_ms: Option<u64>,
+    toast_deadline_ms: Option<u64>,
     next_deadline_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<Duration> {
@@ -492,9 +559,11 @@ pub(crate) fn next_frame_delay(
             next_deadline_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
         let settle =
             geom_settle_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
-        // 几何还没停稳 0.6 秒：结算时刻前必须再出一帧，否则要等下一次
-        // 轮播唤醒才写盘，"移动后随手退出"就会丢位置。
-        [rotation, settle].into_iter().flatten().min()
+        let toast = toast_deadline_ms
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
+        // 几何还没停稳 0.6 秒或轻提示尚未到期：截止时刻前必须再出一帧，
+        // 否则落盘或轻提示清屏会被拖延到下一次轮播唤醒。
+        [rotation, settle, toast].into_iter().flatten().min()
     }
 }
 
@@ -506,7 +575,16 @@ mod tests {
     #[test]
     fn hidden_frame_keeps_the_slow_heartbeat_above_all() {
         assert_eq!(
-            next_frame_delay(false, true, u64::MAX, None, None, Some(0), 1_000),
+            next_frame_delay(
+                false,
+                true,
+                u64::MAX,
+                None,
+                None,
+                Some(1_500),
+                Some(0),
+                1_000
+            ),
             Some(Duration::from_millis(250))
         );
     }
@@ -514,7 +592,7 @@ mod tests {
     #[test]
     fn load_in_flight_polls_fast() {
         assert_eq!(
-            next_frame_delay(true, true, 0, None, None, Some(9_000), 1_000),
+            next_frame_delay(true, true, 0, None, None, None, Some(9_000), 1_000),
             Some(Duration::from_millis(50))
         );
     }
@@ -523,20 +601,20 @@ mod tests {
     fn transition_wakes_per_frame_and_immediately_once_due() {
         // 转场进行中：距截止还远也只睡一帧（16ms），保证连续绘制。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(9_000), None, None, 1_000),
+            next_frame_delay(true, false, 0, Some(9_000), None, None, None, 1_000),
             Some(Duration::from_millis(16))
         );
         // 距截止 5ms：睡 5ms，到期帧不迟到。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(1_005), None, None, 1_000),
+            next_frame_delay(true, false, 0, Some(1_005), None, None, None, 1_000),
             Some(Duration::from_millis(5))
         );
         // 截止已过：0ms，下一帧立即回送完成（不漏发、不拖延）。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(900), None, None, 1_000),
+            next_frame_delay(true, false, 0, Some(900), None, None, None, 1_000),
             Some(Duration::from_millis(0))
         );
-        // 转场优先于治愈保活与轮播截止，但低于隐藏心跳与加载轮询。
+        // 转场优先于治愈保活、轻提示与轮播截止，但低于隐藏心跳与加载轮询。
         assert_eq!(
             next_frame_delay(
                 true,
@@ -544,6 +622,7 @@ mod tests {
                 u64::MAX,
                 Some(9_000),
                 None,
+                Some(2_000),
                 Some(60_000),
                 1_000
             ),
@@ -555,7 +634,7 @@ mod tests {
     fn heal_keepalive_beats_the_slide_deadline() {
         // 保活窗口内（now < 截止）：50ms 出帧，不睡到轮播截止。
         assert_eq!(
-            next_frame_delay(true, false, 3_000, None, None, Some(60_000), 1_000),
+            next_frame_delay(true, false, 3_000, None, None, None, Some(60_000), 1_000),
             Some(Duration::from_millis(50))
         );
     }
@@ -563,12 +642,12 @@ mod tests {
     #[test]
     fn expired_heal_window_falls_back_to_the_slide_deadline() {
         assert_eq!(
-            next_frame_delay(true, false, 3_000, None, None, Some(60_000), 3_000),
+            next_frame_delay(true, false, 3_000, None, None, None, Some(60_000), 3_000),
             Some(Duration::from_millis(57_000))
         );
         // 截止已过按 0 处理，不欠账。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, Some(500), 1_000),
+            next_frame_delay(true, false, 0, None, None, None, Some(500), 1_000),
             Some(Duration::from_millis(0))
         );
     }
@@ -576,7 +655,7 @@ mod tests {
     #[test]
     fn idle_without_deadline_requests_nothing() {
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, 1_000),
+            next_frame_delay(true, false, 0, None, None, None, None, 1_000),
             None
         );
     }
@@ -584,13 +663,37 @@ mod tests {
     fn geometry_settle_wakes_earlier_than_the_slide_deadline() {
         // 轮播还剩 10 秒，但几何 0.4 秒后结算：先出帧把位置写盘。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, Some(1_400), Some(11_000), 1_000),
+            next_frame_delay(true, false, 0, None, Some(1_400), None, Some(11_000), 1_000),
             Some(Duration::from_millis(400))
         );
         // 轮播比结算更早时按轮播走。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, Some(11_000), Some(1_500), 1_000),
+            next_frame_delay(true, false, 0, None, Some(11_000), None, Some(1_500), 1_000),
             Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn toast_deadline_wakes_once_and_clearing_restores_idle_zero_redraw() {
+        // 暂停且无其他截止时，轻提示按截止时刻安排单次唤醒。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, Some(2_500), None, 1_000),
+            Some(Duration::from_millis(1_500))
+        );
+        // 轻提示早于轮播截止时优先在轻提示到期点唤醒。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, Some(2_200), Some(30_000), 1_000),
+            Some(Duration::from_millis(1_200))
+        );
+        // 轻提示已过期（尚未清除）立即唤醒 0ms。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, Some(2_500), None, 2_600),
+            Some(Duration::from_millis(0))
+        );
+        // 轻提示清除后回到 None（静止零重绘基线）。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, None, None, 2_600),
+            None
         );
     }
 
@@ -599,11 +702,11 @@ mod tests {
         // 工单 06：轮询跟随拆除后，唤醒裁决不再含吸附轮询间隔——
         // 无截止时不唤醒（静止零重绘基线）；有轮播截止时只按它走。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, 1_000),
+            next_frame_delay(true, false, 0, None, None, None, None, 1_000),
             None
         );
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, Some(60_000), 1_000),
+            next_frame_delay(true, false, 0, None, None, None, Some(60_000), 1_000),
             Some(Duration::from_millis(59_000))
         );
     }

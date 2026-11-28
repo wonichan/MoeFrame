@@ -3,7 +3,10 @@
 mod common;
 
 use moe_frame::{
-    config::{Animation, AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, PlaybackMode},
+    config::{
+        append_move_target, move_target_path_eq, normalize_move_target_path, Animation,
+        AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, MoveTarget, PlaybackMode,
+    },
     window_geom::Insets,
 };
 use std::{fs, path::PathBuf};
@@ -878,4 +881,262 @@ fn running_marker_round_trips_on_the_own_section_only() {
     let fresh_b = ConfigStore::load_for_instance(&path, 2);
     assert_eq!(marker(&fresh_b, 1), Some(false));
     assert_eq!(marker(&fresh_b, 2), Some(true));
+}
+
+// ---------- 常用移动目录（图片整理专题工单 02） ----------
+
+#[test]
+fn move_targets_default_empty_and_legacy_config_without_section_is_not_rewritten() {
+    let path = temp_config("move-targets-default");
+    let store = ConfigStore::load(&path);
+    assert!(store.config().move_targets.is_empty());
+    let bytes_before = fs::read(&path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&bytes_before).contains("move_targets"),
+        "默认无常用目录时不写空段"
+    );
+
+    // 再次加载无 move_targets 段的合法配置：不触发修复写回。
+    let reloaded = ConfigStore::load(&path);
+    assert!(reloaded.config().move_targets.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), bytes_before);
+}
+
+#[test]
+fn move_targets_round_trip_and_clearing_removes_section_cleanly() {
+    let path = temp_config("move-targets-roundtrip");
+    let mut store = ConfigStore::load(&path);
+    let targets = vec![
+        MoveTarget {
+            path: r"D:\收藏\精选 [1]".to_owned(),
+            alias: Some("精选".to_owned()),
+        },
+        MoveTarget {
+            path: r"E:\Archive\2026".to_owned(),
+            alias: None,
+        },
+    ];
+    store.set_move_targets(&targets).unwrap();
+    assert_eq!(store.config().move_targets, targets);
+
+    let reloaded = ConfigStore::load(&path);
+    assert_eq!(reloaded.config().move_targets, targets);
+    assert_eq!(reloaded.config().playback.interval_secs, 30);
+
+    // 清空后移出键并保持文件整洁可重读。
+    store.set_move_targets(&[]).unwrap();
+    assert!(store.config().move_targets.is_empty());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("move_targets"), "{text}");
+    let reloaded = ConfigStore::load(&path);
+    assert!(reloaded.config().move_targets.is_empty());
+}
+
+#[test]
+fn move_targets_repair_bad_items_aliases_and_case_insensitive_duplicates() {
+    let path = temp_config("move-targets-repair");
+    fs::write(
+        &path,
+        r#"
+my_note = "keep"
+
+[[move_targets]]
+path = "  D:\\Fav\\Anime  "
+alias = "  动漫  "
+extra_field = "keep-entry-unknown"
+
+[[move_targets]]
+alias = "缺路径"
+
+[[move_targets]]
+path = "   "
+alias = "纯空白路径"
+
+[[move_targets]]
+path = 42
+
+[[move_targets]]
+path = "d:/fav/anime/"
+alias = "重复大小写斜杠"
+
+[[move_targets]]
+path = "\\\\?\\D:\\FAV\\ANIME\\\\"
+alias = "重复长路径前缀"
+
+[[move_targets]]
+path = "E:\\Photos\\"
+alias = "   "
+
+[[move_targets]]
+path = "F:\\Wallpapers"
+alias = 999
+"#,
+    )
+    .unwrap();
+
+    let store = ConfigStore::load(&path);
+    assert_eq!(
+        store.config().move_targets,
+        vec![
+            MoveTarget {
+                path: r"D:\Fav\Anime".to_owned(),
+                alias: Some("动漫".to_owned()),
+            },
+            MoveTarget {
+                path: r"E:\Photos\".to_owned(),
+                alias: None,
+            },
+            MoveTarget {
+                path: r"F:\Wallpapers".to_owned(),
+                alias: None,
+            },
+        ]
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("my_note = \"keep\""), "{text}");
+    assert!(
+        text.contains("extra_field = \"keep-entry-unknown\""),
+        "{text}"
+    );
+    assert!(!text.contains("重复大小写斜杠"), "{text}");
+    assert!(!text.contains("缺路径"), "{text}");
+    assert!(!text.contains("999"), "{text}");
+
+    // 修复结果已落盘，二次加载不再改文件。
+    let bytes_after_repair = fs::read(&path).unwrap();
+    let reloaded = ConfigStore::load(&path);
+    assert_eq!(reloaded.config().move_targets, store.config().move_targets);
+    assert_eq!(fs::read(&path).unwrap(), bytes_after_repair);
+}
+
+#[test]
+fn move_targets_repair_non_table_items_and_invalid_section_types() {
+    // 混合非表项的内联数组：丢弃非表项与重复项，保留合法项并写回规范表数组。
+    let path = temp_config("move-targets-inline-mixed");
+    fs::write(
+        &path,
+        r#"
+move_targets = [
+    "not-a-table",
+    123,
+    { path = "D:\\Keep", alias = "  收藏  " },
+    { path = "" },
+    { path = "d:\\keep\\", alias = "重复" },
+    { path = "E:\\Plain", alias = 12 }
+]
+"#,
+    )
+    .unwrap();
+    let store = ConfigStore::load(&path);
+    assert_eq!(
+        store.config().move_targets,
+        vec![
+            MoveTarget {
+                path: r"D:\Keep".to_owned(),
+                alias: Some("收藏".to_owned()),
+            },
+            MoveTarget {
+                path: r"E:\Plain".to_owned(),
+                alias: None,
+            },
+        ]
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[[move_targets]]"), "{text}");
+
+    // 标量或单表错型：整段丢弃并回空向量，不伤及其他字段。
+    for (tag, body) in [
+        (
+            "move-targets-scalar",
+            "move_targets = \"bad\"\n[playback]\ninterval_secs = 45\n",
+        ),
+        (
+            "move-targets-single-table",
+            "[move_targets]\npath = \"D:\\\\One\"\n[playback]\ninterval_secs = 45\n",
+        ),
+    ] {
+        let path = temp_config(tag);
+        fs::write(&path, body).unwrap();
+        let store = ConfigStore::load(&path);
+        assert!(store.config().move_targets.is_empty(), "{tag}");
+        assert_eq!(store.config().playback.interval_secs, 45, "{tag}");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("move_targets"), "{tag}: {text}");
+    }
+}
+
+#[test]
+fn set_move_targets_preserves_other_instances_and_global_keys() {
+    let path = temp_config("move-targets-multi-instance");
+    let mut a = ConfigStore::load_for_instance(&path, 1);
+    let mut b = ConfigStore::load_for_instance(&path, 2);
+    a.set_image_folder(Some(r"D:\A 图库")).unwrap();
+    b.set_image_folder(Some(r"D:\B 图库")).unwrap();
+    b.set_window_geometry(Some(500), Some(300), 640, 400)
+        .unwrap();
+    b.set_interval_secs(88).unwrap();
+
+    // A 写入常用移动目录：不得回滚 B 的图库、几何与全局间隔。
+    let targets = vec![MoveTarget {
+        path: r"D:\归档".to_owned(),
+        alias: Some("归档".to_owned()),
+    }];
+    a.set_move_targets(&targets).unwrap();
+
+    let fresh_a = ConfigStore::load_for_instance(&path, 1);
+    let fresh_b = ConfigStore::load_for_instance(&path, 2);
+    assert_eq!(fresh_a.config().move_targets, targets);
+    assert_eq!(fresh_b.config().move_targets, targets);
+    assert_eq!(fresh_a.config().image_folder.as_deref(), Some(r"D:\A 图库"));
+    assert_eq!(fresh_b.config().image_folder.as_deref(), Some(r"D:\B 图库"));
+    assert_eq!(
+        (
+            fresh_b.config().window.x,
+            fresh_b.config().window.y,
+            fresh_b.config().window.width,
+            fresh_b.config().window.height
+        ),
+        (Some(500), Some(300), 640, 400)
+    );
+    assert_eq!(fresh_b.config().playback.interval_secs, 88);
+}
+
+#[test]
+fn move_target_path_normalization_and_append_dedup_helpers() {
+    assert_eq!(normalize_move_target_path(r"D:\Fav\"), r"d:\fav");
+    assert_eq!(normalize_move_target_path("d:/fav///"), r"d:\fav");
+    assert_eq!(normalize_move_target_path(r"\\?\D:\Fav\"), r"d:\fav");
+    assert_eq!(
+        normalize_move_target_path(r"\\?\UNC\Server\Share\"),
+        r"\\server\share"
+    );
+    assert_eq!(
+        normalize_move_target_path(r"D:\Pics\\.\Sub\..\Fav"),
+        r"d:\pics\fav"
+    );
+    assert_eq!(normalize_move_target_path(r"C:\"), r"c:\");
+    assert_eq!(normalize_move_target_path(r"c:///"), r"c:\");
+    assert!(move_target_path_eq(r"D:\Anime", r"d:/anime\"));
+    assert!(move_target_path_eq(r"D:\Anime", r"D:\.\Sub\..\Anime\\"));
+    assert!(move_target_path_eq(r"C:\", r"c:\\"));
+    assert!(!move_target_path_eq(r"C:\", r"C:\Anime"));
+
+    let mut list = Vec::new();
+    assert!(!append_move_target(&mut list, "   ", Some("空")));
+    assert!(append_move_target(&mut list, r" D:\Fav ", Some("  精选  ")));
+    assert!(!append_move_target(&mut list, r"d:/fav/", Some("重复")));
+    assert!(append_move_target(&mut list, r"E:\Archive", Some("   ")));
+    assert_eq!(
+        list,
+        vec![
+            MoveTarget {
+                path: r"D:\Fav".to_owned(),
+                alias: Some("精选".to_owned()),
+            },
+            MoveTarget {
+                path: r"E:\Archive".to_owned(),
+                alias: None,
+            },
+        ]
+    );
 }
