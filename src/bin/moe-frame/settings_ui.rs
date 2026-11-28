@@ -59,7 +59,7 @@ impl FrameApp {
             appearance: self.appearance,
             frame: self.frame,
             window_snap: self.window_snap,
-            edge_dock: self.edge_dock,
+            edge_dock: self.dock.mode,
             move_targets: self.move_targets.clone(),
         }
     }
@@ -306,7 +306,7 @@ impl FrameApp {
             },
             interval_now: self.core.interval_secs(),
             autostart_now: self.autostart.enabled(),
-            edge_dock_now: self.edge_dock,
+            edge_dock_now: self.dock.mode,
             window_snap_now: self.window_snap,
             move_targets_now: self.move_targets.clone(),
             current_showing: match self.core.view() {

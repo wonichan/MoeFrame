@@ -257,6 +257,15 @@ pub struct GestureRelayoutInput {
     pub target_work_area: WindowRect,
 }
 
+/// 启动首帧入队定序策略（纯判定，不含窗口句柄）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupDockOrder {
+    /// 按当前坐标顺排（恢复启动或 1 号冷启动无活伙伴）。
+    ByPosition,
+    /// 新开相框直接追加到所在屏队尾。
+    AppendEnd,
+}
+
 /// 贴边停靠开启时启动首帧的入队策略：
 /// - 恢复启动（`--instance <N>`）或 1 号冷启动（无活伙伴）按位置恢复既有顺序；
 /// - 非恢复启动且已有活伙伴或非 1 号新开（双击程序 / 托盘「新建相框」）直接排入队尾。
@@ -264,16 +273,11 @@ pub const fn startup_order_mode(
     is_recovered_launch: bool,
     has_live_partners_at_launch: bool,
     instance_number: u32,
-    own_id: u64,
-) -> DockOrderMode {
-    if is_recovered_launch {
-        DockOrderMode::ByPosition
-    } else if has_live_partners_at_launch || instance_number > 1 {
-        DockOrderMode::AppendEnd {
-            appended_id: own_id,
-        }
+) -> StartupDockOrder {
+    if !is_recovered_launch && (has_live_partners_at_launch || instance_number > 1) {
+        StartupDockOrder::AppendEnd
     } else {
-        DockOrderMode::ByPosition
+        StartupDockOrder::ByPosition
     }
 }
 
@@ -414,7 +418,7 @@ pub fn solve_multi_frame(
     out
 }
 
-fn monitor_key_eq(a: WindowRect, b: WindowRect) -> bool {
+pub fn monitor_key_eq(a: WindowRect, b: WindowRect) -> bool {
     a.left.to_bits() == b.left.to_bits()
         && a.top.to_bits() == b.top.to_bits()
         && a.right.to_bits() == b.right.to_bits()

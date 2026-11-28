@@ -36,10 +36,10 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumWindows, GetPropA,
-            GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-            RegisterWindowMessageW, RemovePropA, SetPropA, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_NOZORDER, WM_CLOSE,
+            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumWindows, GetClientRect,
+            GetPropA, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+            PostMessageW, RegisterWindowMessageW, RemovePropA, SetPropA, SWP_NOACTIVATE,
+            SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE,
         },
     },
 };
@@ -150,17 +150,9 @@ pub(crate) fn relation_partners(own_hwnd: isize, own_scale: f32) -> Vec<SnapPart
     if own_hwnd == 0 {
         return Vec::new();
     }
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return Vec::new();
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     hwnds
         .into_iter()
         .filter_map(|hwnd| {
@@ -295,17 +287,9 @@ fn verify_moe_frame_window(
 /// 单遍枚举当前所有可见的同类 `MoeFrame` 相框（含本窗自身），产出物理像素矩形、
 /// 显示器/工作区矩形与实例编号（优先读窗口属性，缺失时回退锁文件）。
 pub(crate) fn visible_edge_dock_frames(app_dir: Option<&std::path::Path>) -> Vec<EdgeDockWindow> {
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return Vec::new();
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     hwnds
         .into_iter()
         .filter_map(|hwnd| {
@@ -375,17 +359,9 @@ pub(crate) fn wake_edge_dock_partners(own_hwnd: isize) -> usize {
     if wakeup_msg == 0 {
         return 0;
     }
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return 0;
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     let mut sent = 0;
     for hwnd in hwnds {
         if verify_moe_frame_window(hwnd, &own_exe, own_hwnd, false).is_none() {
@@ -407,17 +383,9 @@ pub(crate) fn wake_edge_dock_partners(own_hwnd: isize) -> usize {
 /// 本进程此时尚无窗口，枚举到的都是别家；编号对不上的（锁已
 /// 释放等）跳过。选择规则在库 `instance::cascade_base_position`。
 pub(crate) fn startup_partner_positions(app_dir: &std::path::Path) -> Vec<(u32, [f32; 2])> {
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return Vec::new();
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     hwnds
         .into_iter()
         .filter_map(|hwnd| {
@@ -457,17 +425,9 @@ pub(crate) fn exit_all_partners(own_hwnd: isize, own_scale: f32) -> usize {
     if own_hwnd == 0 {
         return 0;
     }
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return 0;
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     let mut sent = 0;
     for hwnd in hwnds {
         let Some(candidate) = candidate_for_window(hwnd, own_hwnd, own_scale, false) else {
@@ -528,17 +488,9 @@ pub(crate) fn drag_partners(own_hwnd: isize) -> Vec<DragSnapPartner> {
     if own_hwnd == 0 {
         return Vec::new();
     }
-    let Some(own_exe) = std::env::current_exe()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
-    else {
+    let Some((own_exe, hwnds)) = enum_windows_with_own_exe() else {
         return Vec::new();
     };
-    let mut hwnds: Vec<HWND> = Vec::new();
-    // SAFETY: 同 collect_window 的回调口径。
-    unsafe {
-        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
-    }
     hwnds
         .into_iter()
         .filter_map(|hwnd| {
@@ -573,6 +525,23 @@ pub(crate) fn partner_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
         right: rect.right as f32,
         bottom: rect.bottom as f32,
     })
+}
+
+/// 一扇窗口当前客户区的物理像素宽高（GetClientRect 原值）；窗口已销毁时返回 None。
+pub(crate) fn client_size_physical(hwnd_value: u64) -> Option<[f32; 2]> {
+    if hwnd_value == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: hwnd_value 是枚举/本窗记录的窗口句柄值；GetClientRect 只写出客户区矩形，
+    // 窗口已销毁或句柄无效时返回 0。
+    if unsafe { GetClientRect(hwnd_value as usize as HWND, &mut rect) } == 0 {
+        return None;
+    }
+    Some([
+        (rect.right - rect.left).max(0) as f32,
+        (rect.bottom - rect.top).max(0) as f32,
+    ])
 }
 
 /// 一扇窗口所在显示器的工作区（物理像素，rcWork 原值）。
@@ -653,6 +622,19 @@ pub(crate) fn own_dpi(own_hwnd: isize) -> u32 {
     }
     // SAFETY: 只读本窗 DPI。
     unsafe { GetDpiForWindow(own_hwnd as HWND) }
+}
+
+/// 取得当前进程可执行文件规范路径并枚举全部顶层窗口句柄，供跨进程伙伴枚举复用。
+fn enum_windows_with_own_exe() -> Option<(String, Vec<HWND>)> {
+    let own_exe = std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())?;
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: collect_window 只向 lparam 指向的本栈 Vec 追加 HWND，枚举期间有效。
+    unsafe {
+        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
+    }
+    Some((own_exe, hwnds))
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {

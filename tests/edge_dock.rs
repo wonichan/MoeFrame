@@ -5,7 +5,8 @@ use moe_frame::{
     edge_dock::{
         effective_window_snap, plan_gesture_relayout, snap_detach_menu_visible, solve_multi_frame,
         solve_single_frame, startup_order_mode, DockFrameInput, DockOrderMode, DockPlacement,
-        EdgeDock, EdgeDockButton, GestureKind, GestureRelayoutInput, HorizontalDock, VerticalDock,
+        EdgeDock, EdgeDockButton, GestureKind, GestureRelayoutInput, HorizontalDock,
+        StartupDockOrder, VerticalDock,
     },
     snap::WindowRect,
 };
@@ -1171,29 +1172,29 @@ fn plan_gesture_relayout_handles_cross_monitor_move_resize_and_esc_cancel() {
 fn startup_order_mode_distinguishes_recovery_from_newly_opened_frames() {
     // 恢复启动（带 --instance <N>）：一律按落盘位置恢复既有排列次序。
     assert_eq!(
-        startup_order_mode(true, true, 2, 99),
-        DockOrderMode::ByPosition
+        startup_order_mode(true, true, 2),
+        StartupDockOrder::ByPosition
     );
     assert_eq!(
-        startup_order_mode(true, false, 1, 99),
-        DockOrderMode::ByPosition
+        startup_order_mode(true, false, 1),
+        StartupDockOrder::ByPosition
     );
     // 1 号冷启动且无活伙伴：按位置顺排。
     assert_eq!(
-        startup_order_mode(false, false, 1, 99),
-        DockOrderMode::ByPosition
+        startup_order_mode(false, false, 1),
+        StartupDockOrder::ByPosition
     );
     // 非恢复启动且已有活伙伴（包含退出 1 号后重开补号）或非 1 号新开：直接追加到队尾。
     assert_eq!(
-        startup_order_mode(false, true, 1, 99),
-        DockOrderMode::AppendEnd { appended_id: 99 }
+        startup_order_mode(false, true, 1),
+        StartupDockOrder::AppendEnd
     );
     assert_eq!(
-        startup_order_mode(false, true, 2, 99),
-        DockOrderMode::AppendEnd { appended_id: 99 }
+        startup_order_mode(false, true, 2),
+        StartupDockOrder::AppendEnd
     );
     assert_eq!(
-        startup_order_mode(false, false, 2, 99),
-        DockOrderMode::AppendEnd { appended_id: 99 }
+        startup_order_mode(false, false, 2),
+        StartupDockOrder::AppendEnd
     );
 }

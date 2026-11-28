@@ -384,15 +384,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let window = host_init.window.clone();
     let saved_position = host_init.saved_position.map(|p| egui::pos2(p[0], p[1]));
     let edge_dock_append_on_startup = host_init.edge_dock.is_active()
-        && matches!(
-            moe_frame::edge_dock::startup_order_mode(
-                is_recovered,
-                has_live_partners,
-                instance_number,
-                0,
-            ),
-            moe_frame::edge_dock::DockOrderMode::AppendEnd { .. }
-        );
+        && moe_frame::edge_dock::startup_order_mode(
+            is_recovered,
+            has_live_partners,
+            instance_number,
+        ) == moe_frame::edge_dock::StartupDockOrder::AppendEnd;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MoeFrame")
@@ -516,12 +512,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 autostart_store: RegAutostartStore,
                 appearance: host_init.appearance,
                 window_snap: host_init.window_snap,
-                edge_dock: host_init.edge_dock,
-                edge_dock_startup_applied: false,
-                edge_dock_append_on_startup,
-                suppress_exit_relayout: false,
-                last_dock_outer_size: None,
-                pending_dock_resize: None,
+                dock: EdgeDockRuntime::new(host_init.edge_dock, edge_dock_append_on_startup),
                 move_targets: host_init.move_targets.clone(),
                 toast: None,
                 snap_detach_available: false,
