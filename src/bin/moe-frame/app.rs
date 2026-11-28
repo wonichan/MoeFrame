@@ -90,6 +90,14 @@ pub(crate) struct FrameApp {
     /// config_sync 写回；WM_MOVING 子类化回调经静态镜像读同一
     /// 值（关闭时不求解、不改矩形，见 snap_subclass）。
     pub(crate) window_snap: bool,
+    /// 贴边停靠全局模式（贴边停靠专题工单 01）：启动自 HostInit 读入，
+    /// 激活期间窗口吸附自动休眠、单相框按物理像素 0px 贴紧工作区边缘。
+    pub(crate) edge_dock: moe_frame::edge_dock::EdgeDock,
+    /// 启动后是否已完成首次可见贴边停靠落位。
+    pub(crate) edge_dock_startup_applied: bool,
+    /// 最近一次贴边停靠同步时的物理外框尺寸（宽, 高）：区分自身尺寸
+    /// 落地微调与跨进程被动移位，避免被动位移回声。
+    pub(crate) last_dock_outer_size: Option<[i32; 2]>,
     /// 常用移动目录列表（图片整理专题工单 02/03）：全局共享，启动自
     /// HostInit 读入，经右键「选择其他目录…」与设置窗维护写回，多开
     /// 实例通过 `poll_global_sync` 只读热同步。
@@ -234,6 +242,10 @@ impl FrameApp {
                 Effect::ShowFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.edge_dock.is_active() {
+                        self.dock_single_frame(ctx, None);
+                        self.edge_dock_startup_applied = true;
+                    }
                 }
                 Effect::RaiseFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -363,12 +375,33 @@ impl FrameApp {
     /// 写回与否由调用方决定（设置窗路径经 config_sync 写回；同步
     /// 路径只读应用、绝不写回）。工单 06 起无轮询可停摆/武装：
     /// 子类化回调读的是同一开关值的静态镜像，关闭即不求解。
-    pub(crate) fn apply_window_snap_value(&mut self, target: bool) {
-        self.window_snap = target;
-        super::snap_subclass::set_enabled(target);
-        if !target {
+    fn sync_effective_window_snap(&mut self) {
+        let effective =
+            moe_frame::edge_dock::effective_window_snap(self.window_snap, self.edge_dock);
+        super::snap_subclass::set_enabled(effective);
+        if !effective {
             self.snap_detach_available = false;
             self.snap_anchor.clear();
+        }
+    }
+
+    pub(crate) fn apply_window_snap_value(&mut self, target: bool) {
+        self.window_snap = target;
+        self.sync_effective_window_snap();
+    }
+
+    /// 贴边停靠模式的宿主落地（贴边停靠专题工单 01）：同步窗口吸附
+    /// 休眠镜像；开启时清理吸附菜单/锚边态并立即贴边。
+    pub(crate) fn apply_edge_dock_value(
+        &mut self,
+        ctx: &egui::Context,
+        target: moe_frame::edge_dock::EdgeDock,
+    ) {
+        self.edge_dock = target;
+        self.sync_effective_window_snap();
+        if self.edge_dock.is_active() && self.core.frame_visible() {
+            self.dock_single_frame(ctx, None);
+            self.edge_dock_startup_applied = true;
         }
     }
 
@@ -405,6 +438,9 @@ impl FrameApp {
         }
         if globals.window_snap != self.window_snap {
             self.apply_window_snap_value(globals.window_snap);
+        }
+        if globals.edge_dock != self.edge_dock {
+            self.apply_edge_dock_value(ctx, globals.edge_dock);
         }
         if globals.move_targets != self.move_targets {
             self.move_targets = globals.move_targets;

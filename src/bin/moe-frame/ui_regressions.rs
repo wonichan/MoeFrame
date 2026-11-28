@@ -159,6 +159,9 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
         autostart_store: super::RegAutostartStore,
         appearance: host.appearance,
         window_snap: host.window_snap,
+        edge_dock: host.edge_dock,
+        edge_dock_startup_applied: false,
+        last_dock_outer_size: None,
         move_targets: host.move_targets.clone(),
         toast: None,
         snap_detach_available: false,
@@ -683,5 +686,129 @@ fn apply_image_removed_clears_state_when_last_image_is_removed() {
     assert!(app.transition.is_none());
     assert!(app.held_autoplay.is_none());
     assert!(app.pipeline.current_key().is_none());
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+fn run_settings_frame(
+    app: &mut super::FrameApp,
+    ctx: &Context,
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0))),
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        app.run_settings_frame_headless(ui, 1_000);
+    });
+    output.textures_delta.clear();
+    output
+}
+
+fn click_settings_text(app: &mut super::FrameApp, ctx: &Context, label: &str) -> egui::FullOutput {
+    let output = run_settings_frame(app, ctx, Vec::new());
+    let pos = painted_text_center(&output, label)
+        .unwrap_or_else(|| panic!("expected settings text `{label}` to be painted"));
+    run_settings_frame(
+        app,
+        ctx,
+        vec![
+            Event::PointerMoved(pos),
+            pointer_button(pos, PointerButton::Primary, true),
+        ],
+    );
+    run_settings_frame(
+        app,
+        ctx,
+        vec![pointer_button(pos, PointerButton::Primary, false)],
+    );
+    run_settings_frame(app, ctx, Vec::new())
+}
+
+#[test]
+fn context_menu_hides_snap_detach_item_when_edge_dock_is_active() {
+    // 贴边停靠关闭时：满足吸附关系条件即显示「脱离吸附组」。
+    let (mut off_app, off_temp) = test_app("edge-dock-menu-detach-off");
+    let off_ctx = Context::default();
+    off_app.snap_detach_available = true;
+    off_app.edge_dock = moe_frame::edge_dock::EdgeDock::OFF;
+    let off_menu = open_context_menu(&mut off_app, &off_ctx);
+    assert!(painted_text_center(&off_menu, "脱离吸附组").is_some());
+    let _ = std::fs::remove_dir_all(off_temp);
+
+    // 贴边停靠开启时：隐藏「脱离吸附组」，其余常规菜单项保留。
+    let (mut docked_app, docked_temp) = test_app("edge-dock-menu-detach-on");
+    let docked_ctx = Context::default();
+    docked_app.snap_detach_available = true;
+    docked_app.edge_dock = moe_frame::edge_dock::EdgeDock::RIGHT;
+    let docked_menu = open_context_menu(&mut docked_app, &docked_ctx);
+    assert!(painted_text_center(&docked_menu, "脱离吸附组").is_none());
+    assert!(painted_text_center(&docked_menu, "设置").is_some());
+    assert!(painted_text_center(&docked_menu, "退出").is_some());
+    let _ = std::fs::remove_dir_all(docked_temp);
+}
+
+#[test]
+fn settings_ui_renders_edge_dock_five_buttons_toggles_states_and_shows_dormant_snap_hint() {
+    let (mut app, temp) = test_app("edge-dock-settings-ui");
+    let ctx = Context::default();
+    let config_path = temp.join("config.toml");
+
+    app.request_settings(&ctx);
+    assert!(app.settings_open);
+
+    let initial = run_settings_frame(&mut app, &ctx, Vec::new());
+    for label in [
+        "贴边停靠",
+        "关闭",
+        "相框靠左",
+        "相框靠右",
+        "相框靠上",
+        "相框靠下",
+        "窗口吸附",
+    ] {
+        assert!(
+            painted_text_center(&initial, label).is_some(),
+            "missing settings label: {label}"
+        );
+    }
+    assert!(
+        painted_text_center(&initial, "贴边停靠开启时暂不生效").is_none(),
+        "hint must stay hidden while edge dock is off"
+    );
+    assert!(app.window_snap);
+
+    // 点击「相框靠右」：即时生效落盘并展示「窗口吸附」休眠提示，原勾选保持 true。
+    let after_right = click_settings_text(&mut app, &ctx, "相框靠右");
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::RIGHT);
+    assert!(app.window_snap);
+    assert!(painted_text_center(&after_right, "贴边停靠开启时暂不生效").is_some());
+    let disk = std::fs::read_to_string(&config_path).unwrap();
+    assert!(disk.contains("edge_dock = \"right\""), "{disk}");
+
+    // 停靠开启期间仍可独立勾选/取消「窗口吸附」，互不改写。
+    let after_snap_toggle = click_settings_text(&mut app, &ctx, "窗口吸附");
+    assert!(!app.window_snap);
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::RIGHT);
+    assert!(painted_text_center(&after_snap_toggle, "贴边停靠开启时暂不生效").is_some());
+
+    // 组合成右上 → 覆盖为左上 → 再点靠上退回靠左 → 点「关闭」回 Off 且隐藏提示。
+    click_settings_text(&mut app, &ctx, "相框靠上");
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::TOP_RIGHT);
+
+    click_settings_text(&mut app, &ctx, "相框靠左");
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::TOP_LEFT);
+
+    click_settings_text(&mut app, &ctx, "相框靠上");
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::LEFT);
+
+    let after_off = click_settings_text(&mut app, &ctx, "关闭");
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::OFF);
+    assert!(!app.window_snap);
+    assert!(painted_text_center(&after_off, "贴边停靠开启时暂不生效").is_none());
+    let disk = std::fs::read_to_string(&config_path).unwrap();
+    assert!(disk.contains("edge_dock = \"off\""), "{disk}");
+
     let _ = std::fs::remove_dir_all(temp);
 }

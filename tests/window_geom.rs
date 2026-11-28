@@ -31,6 +31,7 @@ fn obs_with_insets(pos: [f32; 2], inner: [f32; 2], now: f64, insets: Insets) -> 
         now_secs: now,
         insets,
         snap_anchor: Vec::new(),
+        edge_dock_active: false,
     }
 }
 
@@ -287,7 +288,7 @@ fn changing_images_updates_the_window_aspect() {
 #[test]
 fn restore_default_sizes_places_and_saves() {
     let mut m = machine((Some(300), Some(200), 800, 600), None, true);
-    let commands = m.restore_default(Some(MONITOR), true, Insets::ZERO);
+    let commands = m.restore_default(Some(MONITOR), true, Insets::ZERO, false);
     assert_eq!(
         commands,
         vec![
@@ -302,7 +303,7 @@ fn restore_default_sizes_places_and_saves() {
 #[test]
 fn restore_default_uses_the_current_image_ratio_and_height() {
     let mut m = machine((Some(300), Some(200), 800, 600), Some(2.0), true);
-    let commands = m.restore_default(Some(MONITOR), true, Insets::ZERO);
+    let commands = m.restore_default(Some(MONITOR), true, Insets::ZERO, false);
     assert_eq!(
         commands,
         vec![
@@ -316,14 +317,14 @@ fn restore_default_uses_the_current_image_ratio_and_height() {
 #[test]
 fn restore_default_shows_a_hidden_frame() {
     let mut m = machine(SAVED, None, true);
-    let commands = m.restore_default(Some(MONITOR), false, Insets::ZERO);
+    let commands = m.restore_default(Some(MONITOR), false, Insets::ZERO, false);
     assert!(commands.contains(&GeomCommand::ShowFrame));
 }
 
 #[test]
 fn restore_default_without_a_monitor_keeps_the_saved_position() {
     let mut m = machine((Some(300), Some(200), 800, 600), None, true);
-    let commands = m.restore_default(None, true, Insets::ZERO);
+    let commands = m.restore_default(None, true, Insets::ZERO, false);
     assert!(!commands
         .iter()
         .any(|c| matches!(c, GeomCommand::SetOuterPosition(_))));
@@ -399,7 +400,7 @@ fn restore_default_sizes_by_outer_height_with_insets() {
     // 恢复默认按外框总高 320：画面高 320−60=260 → 画面宽 520 →
     // 外框 [560, 320]，落盘与放置都按外框尺寸。
     let mut m = machine((Some(300), Some(200), 800, 600), Some(2.0), true);
-    let commands = m.restore_default(Some(MONITOR), true, UNEQUAL_INSETS);
+    let commands = m.restore_default(Some(MONITOR), true, UNEQUAL_INSETS, false);
     assert_eq!(
         commands,
         vec![
@@ -837,4 +838,90 @@ fn external_position_only_move_is_absorbed_without_correction() {
         })
         .collect();
     assert_eq!(saves, vec![(Some(340), Some(180), 480, 320)]);
+}
+
+// ---------- 贴边停靠（贴边停靠专题工单 01） ----------
+
+#[test]
+fn edge_dock_active_resizes_for_aspect_and_insets_without_6px_clamp_or_snap_anchor() {
+    let area = [0.0, 0.0, 1920.0, 1080.0];
+    let saved: GeometryRecord = (Some(1600), Some(100), 320, 320);
+    let mut m = machine(saved, Some(1.0), true);
+
+    let mut first = obs_in_work_area([1600.0, 100.0], [320.0, 320.0], 0.0, area);
+    first.edge_dock_active = true;
+    assert!(m.observe(&first).is_empty());
+
+    // 切宽图 + 非零吸附锚边：外框宽 320→640 在 x=1600 溢出工作区右界，
+    // 但停靠开启期间必须跳过 6px 钳制与锚边定位，仅发 SetInnerSize。
+    m.set_image_aspect(Some(2.0));
+    let mut second = obs_in_work_area([1600.0, 100.0], [320.0, 320.0], 0.1, area);
+    second.edge_dock_active = true;
+    second.snap_anchor = vec![moe_frame::snap_follow::AnchorEdge::Right];
+    let commands = m.observe(&second);
+    assert_eq!(sizes(&commands), vec![[640.0, 320.0]]);
+    assert!(positions(&commands).is_empty(), "{commands:?}");
+
+    // 改外观内距同理：重算外框尺寸并继续跳过位置推挤。
+    let mut third = obs_with_insets([1280.0, 100.0], [640.0, 320.0], 0.2, UNEQUAL_INSETS);
+    third.work_area = Some(area);
+    third.edge_dock_active = true;
+    let commands = m.observe(&third);
+    assert_eq!(sizes(&commands), vec![[560.0, 320.0]]);
+    assert!(positions(&commands).is_empty(), "{commands:?}");
+}
+
+#[test]
+fn edge_dock_active_skips_first_placement_and_startup_clamp_without_later_jump() {
+    // 无存档位置：停靠开启时跳过右下角 -24px 首次放置；之后切回关闭也不补跳。
+    let mut m = machine((None, None, 480, 320), None, false);
+    let mut first = obs([1440.0, 0.0], [480.0, 320.0], 0.0);
+    first.edge_dock_active = true;
+    let commands = m.observe(&first);
+    assert!(positions(&commands).is_empty(), "{commands:?}");
+
+    let off = obs([1440.0, 0.0], [480.0, 320.0], 0.1);
+    assert!(positions(&m.observe(&off)).is_empty());
+
+    // 启动离屏坐标：停靠开启时跳过旧版主屏右下角钳制。
+    let mut offscreen = machine((Some(5000), Some(100), 480, 320), None, true);
+    let mut frame = obs([5000.0, 100.0], [480.0, 320.0], 0.0);
+    frame.edge_dock_active = true;
+    assert!(positions(&offscreen.observe(&frame)).is_empty());
+}
+
+#[test]
+fn edge_dock_active_absorbs_passive_relayout_moves_without_correction() {
+    let mut m = machine((Some(1600), Some(100), 320, 320), Some(1.0), true);
+    let mut init = obs([1600.0, 100.0], [320.0, 320.0], 0.0);
+    init.edge_dock_active = true;
+    assert!(m.observe(&init).is_empty());
+
+    // 被触发方原子移位到 (1440, 0)：只吸收位置并走防抖落盘，不发任何尺寸/位置校正。
+    let mut moved = obs([1440.0, 0.0], [320.0, 320.0], 0.1);
+    moved.edge_dock_active = true;
+    let commands = m.observe(&moved);
+    assert!(sizes(&commands).is_empty(), "{commands:?}");
+    assert!(positions(&commands).is_empty(), "{commands:?}");
+
+    let mut settled = obs([1440.0, 0.0], [320.0, 320.0], 0.8);
+    settled.edge_dock_active = true;
+    assert_eq!(
+        saves(&m.observe(&settled)),
+        vec![(Some(1440), Some(0), 320, 320)]
+    );
+}
+
+#[test]
+fn restore_default_with_edge_dock_active_resets_height_only_without_bottom_right_position() {
+    let mut m = machine((Some(1300), Some(200), 800, 600), Some(2.0), true);
+    let commands = m.restore_default(Some(MONITOR), false, Insets::ZERO, true);
+    assert_eq!(
+        commands,
+        vec![
+            GeomCommand::SetInnerSize([640.0, 320.0]),
+            GeomCommand::ShowFrame,
+            GeomCommand::SaveGeometry((Some(1300), Some(200), 640, 320)),
+        ]
+    );
 }

@@ -11,6 +11,7 @@ use moe_frame::{
         Animation, AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, MoveTarget, PlaybackMode,
     },
     config_sync::ConfigSync,
+    edge_dock::EdgeDock,
 };
 use std::{
     io,
@@ -506,4 +507,41 @@ fn save_move_targets_failure_logs_one_line_without_blocking() {
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 1, "失败记一行：{log}");
     assert!(lines[0].contains("move_targets"), "{}", lines[0]);
+}
+
+#[test]
+fn edge_dock_flows_through_startup_and_mirror_writes() {
+    let root = temp_root("config-sync", "edge-dock");
+    let (config_path, log_path) = paths(&root);
+    let mut registry = FakeStore::default();
+    let (mut sync, package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
+    assert_eq!(package.host.edge_dock, EdgeDock::OFF);
+
+    sync.save_edge_dock(EdgeDock::TOP_RIGHT);
+    let config = ConfigStore::load(&config_path).config().clone();
+    assert_eq!(config.general.edge_dock, EdgeDock::TOP_RIGHT);
+
+    let mut registry = FakeStore::default();
+    let (_sync, package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
+    assert_eq!(package.host.edge_dock, EdgeDock::TOP_RIGHT);
+}
+
+#[test]
+fn save_edge_dock_failure_logs_one_line_without_blocking() {
+    let root = temp_root("config-sync", "edge-dock-failure");
+    let (config_path, log_path) = paths(&root);
+    seed_config(&config_path);
+    let mut registry = FakeStore {
+        actual: true,
+        ..Default::default()
+    };
+    let (mut sync, _package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
+    std::fs::remove_file(&config_path).expect("remove config");
+    std::fs::create_dir(&config_path).expect("occupy path with a directory");
+
+    sync.save_edge_dock(EdgeDock::LEFT);
+    let log = std::fs::read_to_string(&log_path).expect("log written");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "失败记一行：{log}");
+    assert!(lines[0].contains("edge_dock"), "{}", lines[0]);
 }

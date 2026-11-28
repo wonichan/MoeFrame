@@ -26,6 +26,7 @@ use crate::{
         Animation, AppearanceMode, BuiltinFrame, ConfigStore, MoveTarget, PlaybackMode,
         WindowConfig,
     },
+    edge_dock::EdgeDock,
     instance::initial_position,
 };
 use std::{
@@ -61,6 +62,9 @@ pub struct HostInit {
     /// 设置窗切换经 save_window_snap 写回；判定逻辑只读本进程这份
     /// 启动值与自身切换（跨实例实时同步归工单 04）。
     pub window_snap: bool,
+    /// 贴边停靠全局模式（贴边停靠专题工单 01）：宿主持有当前值，
+    /// 设置窗切换经 save_edge_dock 写回。
+    pub edge_dock: EdgeDock,
     /// 常用移动目录列表（图片整理专题工单 02）：全局共享，宿主持有
     /// 当前值，设置窗增删改排序及右键「选择其他目录…」自动追加后经
     /// save_move_targets 写回，多实例经 global_sync 只读热同步。
@@ -183,6 +187,7 @@ impl ConfigSync {
             window,
             instance_number,
             window_snap: config.general.window_snap,
+            edge_dock: config.general.edge_dock,
             move_targets: config.move_targets.clone(),
         };
         (
@@ -262,6 +267,13 @@ impl ConfigSync {
     pub fn save_window_snap(&mut self, enabled: bool) {
         let result = self.store.set_window_snap(enabled);
         self.note_write_result("window_snap", result);
+    }
+
+    /// 贴边停靠全局模式写回（贴边停靠专题工单 01）：宿主切换即落盘，
+    /// 只改全局段的 edge_dock 一个键。
+    pub fn save_edge_dock(&mut self, dock: EdgeDock) {
+        let result = self.store.set_edge_dock(dock);
+        self.note_write_result("edge_dock", result);
     }
 
     /// 相框图路径写回（V2 相框外观专题工单 03）：宿主选定即落盘，

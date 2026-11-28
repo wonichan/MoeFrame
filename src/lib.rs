@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod display;
 pub mod display_data;
 pub mod dwm_shadow;
+pub mod edge_dock;
 pub mod frame_art;
 pub mod frame_layout;
 pub mod gesture;

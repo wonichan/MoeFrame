@@ -25,7 +25,9 @@ impl FrameApp {
         // 触」派生锚边与菜单脱离的出现条件；不新增任何唤醒——
         // 静止零重绘口径回到无吸附专题轮询的基线（工单 03 的轮
         // 询跟随已整段拆除，整组联动由子类化层领队搬运）。
-        if self.window_snap && self.core.frame_visible() {
+        if moe_frame::edge_dock::effective_window_snap(self.window_snap, self.edge_dock)
+            && self.core.frame_visible()
+        {
             let own_rect = ctx.input(|input| input.viewport().outer_rect).map(|rect| {
                 moe_frame::snap::WindowRect::from_pos_size(
                     [rect.min.x, rect.min.y],
@@ -74,6 +76,9 @@ impl FrameApp {
                     partners.iter().any(|partner| partner.base == Some(own_id)),
                 );
             }
+        } else {
+            self.snap_detach_available = false;
+            self.snap_anchor.clear();
         }
         let native_gesture = self.native_gesture.is_some();
         let (observation, focused) = ctx.input(|input| {
@@ -98,6 +103,7 @@ impl FrameApp {
                         viewport.inner_rect.map(|rect| rect.width()).unwrap_or(0.0),
                     ),
                     snap_anchor: self.snap_anchor.clone(),
+                    edge_dock_active: self.edge_dock.is_active(),
                 },
                 viewport.focused,
             )
@@ -139,6 +145,23 @@ impl FrameApp {
             }
         }
         self.execute_geometry_commands(ctx, commands);
+        if self.edge_dock.is_active() && self.core.frame_visible() && self.hwnd != 0 {
+            if requested_size.is_some() || !self.edge_dock_startup_applied {
+                self.dock_single_frame(ctx, requested_size);
+                self.edge_dock_startup_applied = true;
+            } else if !observation.pointer_down {
+                if let Some(actual_rect) = super::snap_enum::partner_rect_physical(self.hwnd as u64)
+                {
+                    let actual_size = [
+                        actual_rect.width().round() as i32,
+                        actual_rect.height().round() as i32,
+                    ];
+                    if self.last_dock_outer_size != Some(actual_size) {
+                        self.dock_single_frame(ctx, None);
+                    }
+                }
+            }
+        }
         requested_size
     }
     pub(crate) fn execute_geometry_commands(
@@ -180,8 +203,87 @@ impl FrameApp {
             monitor,
             self.core.frame_visible(),
             self.effective_insets(ctx.viewport_rect().width()),
+            self.edge_dock.is_active(),
         );
+        let requested_size = commands.iter().find_map(|command| match command {
+            GeomCommand::SetInnerSize(size) => Some(*size),
+            _ => None,
+        });
         self.execute_geometry_commands(ctx, commands);
+        if self.edge_dock.is_active() && self.core.frame_visible() {
+            self.dock_single_frame(ctx, requested_size);
+            self.edge_dock_startup_applied = true;
+        }
+    }
+
+    /// 单相框物理像素贴边停靠（工单 01）：按预期（或当前）外框物理尺寸
+    /// 求解目标左上角，通过 Win32 SetWindowPos 以 0 像素紧贴工作区对应边缘。
+    pub(crate) fn dock_single_frame(
+        &mut self,
+        ctx: &egui::Context,
+        expected_logical_inner: Option<[f32; 2]>,
+    ) {
+        if !self.edge_dock.is_active() || self.hwnd == 0 {
+            return;
+        }
+        let Some(actual_rect) = super::snap_enum::partner_rect_physical(self.hwnd as u64) else {
+            return;
+        };
+        let Some(work_area) = super::snap_enum::work_area_rect_physical(self.hwnd as u64) else {
+            return;
+        };
+        let target_rect = match expected_logical_inner {
+            Some(logical_inner) => {
+                let dpi = super::snap_enum::own_dpi(self.hwnd);
+                let scale = if dpi > 0 {
+                    dpi as f32 / 96.0
+                } else {
+                    ctx.pixels_per_point().max(1.0)
+                };
+                let chrome =
+                    ctx.input(|input| input.viewport().inner_rect)
+                        .map_or([0.0, 0.0], |inner| {
+                            [
+                                (actual_rect.width() - (inner.width() * scale).round()).max(0.0),
+                                (actual_rect.height() - (inner.height() * scale).round()).max(0.0),
+                            ]
+                        });
+                let expected_size = [
+                    (logical_inner[0] * scale).round() + chrome[0],
+                    (logical_inner[1] * scale).round() + chrome[1],
+                ];
+                moe_frame::snap::WindowRect::from_pos_size(actual_rect.pos(), expected_size)
+            }
+            None => actual_rect,
+        };
+        self.last_dock_outer_size = Some([
+            target_rect.width().round() as i32,
+            target_rect.height().round() as i32,
+        ]);
+        let solved =
+            moe_frame::edge_dock::solve_single_frame(self.edge_dock, target_rect, work_area);
+        let target_x = solved.left.round() as i32;
+        let target_y = solved.top.round() as i32;
+        let current_x = actual_rect.left.round() as i32;
+        let current_y = actual_rect.top.round() as i32;
+        if target_x != current_x || target_y != current_y {
+            use windows_sys::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER},
+            };
+            // SAFETY: self.hwnd 是本进程相框窗口；仅改左上角位置，不动尺寸、Z 序与焦点。
+            unsafe {
+                SetWindowPos(
+                    self.hwnd as HWND,
+                    std::ptr::null_mut(),
+                    target_x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 

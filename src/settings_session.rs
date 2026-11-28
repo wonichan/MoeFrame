@@ -10,9 +10,12 @@
 //! 基线与快照不一致的字段草稿作废重播种。原 settings_draft 的两条
 //! 结算函数已吸收为本模块的内部实现，不再是公开面。
 
-use crate::config::{
-    move_target_path_eq, normalize_move_target_alias, parse_interval_draft, Animation,
-    AppearanceMode, BuiltinFrame, FramePreset, MoveTarget, PlaybackMode,
+use crate::{
+    config::{
+        move_target_path_eq, normalize_move_target_alias, parse_interval_draft, Animation,
+        AppearanceMode, BuiltinFrame, FramePreset, MoveTarget, PlaybackMode,
+    },
+    edge_dock::{EdgeDock, EdgeDockButton},
 };
 
 /// 带草稿的输入字段。
@@ -38,6 +41,9 @@ pub struct EffectiveValues {
     /// 窗口吸附全局开关（多实例吸附专题工单 02）：点选的同值守卫
     /// 以它为准，生效值归宿主持（启动自配置全局段读入）。
     pub window_snap: bool,
+    /// 贴边停靠全局模式（贴边停靠专题工单 01）：按钮点选转换与
+    /// 同值守卫以它为准。
+    pub edge_dock: EdgeDock,
     /// 常用移动目录列表（图片整理专题工单 03）：全局共享，帧首比对
     /// 同步最新条目与别名基线，不回滚外部热同步改动。
     pub move_targets: Vec<MoveTarget>,
@@ -63,6 +69,8 @@ pub struct Picks {
     pub autostart: Option<bool>,
     /// 窗口吸附开关点选（多实例吸附专题工单 02）：即时控件，与自启同规。
     pub window_snap: Option<bool>,
+    /// 贴边停靠 5 按钮点选（贴边停靠专题工单 01）：即时转换，同值守卫。
+    pub edge_dock_button: Option<EdgeDockButton>,
     pub rescan: bool,
     pub folder_pick: bool,
     pub frame_art_pick: bool,
@@ -90,7 +98,7 @@ pub struct Picks {
 
 /// 本帧要由宿主执行的动作，按返回顺序执行。顺序即定案的应用顺序：
 /// 回车结算 → 模式 → 切换动画 → 外观 → 内置画框参数（预设 → 框宽 → 卡纸宽）→
-/// 间隔预设 → 恢复默认 → 自启 → 窗口吸附开关 → 当前图三项 →
+/// 间隔预设 → 恢复默认 → 自启 → 贴边停靠 → 窗口吸附开关 → 当前图三项 →
 /// 关闭/重扫/选文件夹/选相框图/添加常用移动目录（后五者否决待结算）→
 /// 常用移动目录别名提交/上移/下移/删除 → 帧尾待结算结算。
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +111,7 @@ pub enum SessionAction {
     ApplyIntervalPreset(i64),
     RestoreDefaultGeometry,
     ApplyAutostart(bool),
+    ApplyEdgeDock(EdgeDock),
     ApplyWindowSnap(bool),
     OpenCurrentImage,
     OpenCurrentFolder,
@@ -162,6 +171,8 @@ pub struct SettingsSession {
     frame_now: Option<BuiltinFrame>,
     /// 帧首快照的窗口吸附开关：开关点选的同值守卫用（同规）。
     window_snap_now: Option<bool>,
+    /// 帧首快照的贴边停靠模式：5 按钮转换与同值守卫用。
+    edge_dock_now: Option<EdgeDock>,
     /// 帧首快照的常用移动目录列表（点选应用后随之推进）。
     move_targets_now: Vec<MoveTarget>,
     /// 常用移动目录逐条别名草稿与基线，顺序与 `move_targets_now` 一一对应。
@@ -203,6 +214,7 @@ impl SettingsSession {
         self.appearance_now = Some(effective.appearance);
         self.frame_now = Some(effective.frame);
         self.window_snap_now = Some(effective.window_snap);
+        self.edge_dock_now = Some(effective.edge_dock);
         self.move_target_aliases.clear();
         self.sync_move_targets(&effective.move_targets);
         OpenDecision::Opened
@@ -217,6 +229,7 @@ impl SettingsSession {
         self.appearance_now = Some(effective.appearance);
         self.frame_now = Some(effective.frame);
         self.window_snap_now = Some(effective.window_snap);
+        self.edge_dock_now = Some(effective.edge_dock);
         if self.path.base != effective.folder_text {
             self.path.base = effective.folder_text.clone();
             self.path.text = effective.folder_text.clone();
@@ -395,6 +408,14 @@ impl SettingsSession {
         }
         if let Some(target) = picks.autostart {
             actions.push(SessionAction::ApplyAutostart(target));
+        }
+        if let Some(button) = picks.edge_dock_button {
+            let current = self.edge_dock_now.unwrap_or_default();
+            let next = current.toggle(button);
+            if next != current {
+                self.edge_dock_now = Some(next);
+                actions.push(SessionAction::ApplyEdgeDock(next));
+            }
         }
         if let Some(target) = picks.window_snap {
             // 窗口吸附开关与自启同为即时开关：同值守卫，点选后内部推进。

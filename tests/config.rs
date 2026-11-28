@@ -7,6 +7,7 @@ use moe_frame::{
         append_move_target, move_target_path_eq, normalize_move_target_path, Animation,
         AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, MoveTarget, PlaybackMode,
     },
+    edge_dock::EdgeDock,
     window_geom::Insets,
 };
 use std::{fs, path::PathBuf};
@@ -1138,5 +1139,107 @@ fn move_target_path_normalization_and_append_dedup_helpers() {
                 alias: None,
             },
         ]
+    );
+}
+
+// ---------- 贴边停靠配置（贴边停靠专题工单 01） ----------
+
+#[test]
+fn edge_dock_defaults_to_off_and_round_trips_all_nine_states() {
+    let path = temp_config("edge-dock-roundtrip");
+    let mut store = ConfigStore::load(&path);
+    assert_eq!(store.config().general.edge_dock, EdgeDock::OFF);
+    let initial_text = fs::read_to_string(&path).unwrap();
+    assert!(
+        initial_text.contains("edge_dock = \"off\""),
+        "{initial_text}"
+    );
+
+    for dock in [
+        EdgeDock::LEFT,
+        EdgeDock::RIGHT,
+        EdgeDock::TOP,
+        EdgeDock::BOTTOM,
+        EdgeDock::TOP_LEFT,
+        EdgeDock::TOP_RIGHT,
+        EdgeDock::BOTTOM_LEFT,
+        EdgeDock::BOTTOM_RIGHT,
+        EdgeDock::OFF,
+    ] {
+        store.set_edge_dock(dock).unwrap();
+        assert_eq!(store.config().general.edge_dock, dock);
+        let reloaded = ConfigStore::load(&path);
+        assert_eq!(reloaded.config().general.edge_dock, dock);
+    }
+}
+
+#[test]
+fn legacy_and_invalid_edge_dock_values_repair_to_off_without_clobbering_siblings() {
+    let legacy_path = temp_config("edge-dock-legacy-missing");
+    fs::write(
+        &legacy_path,
+        "[general]\nautostart = true\nwindow_snap = false\ncustom_note = \"keep\"\n",
+    )
+    .unwrap();
+    let legacy = ConfigStore::load(&legacy_path);
+    assert_eq!(legacy.config().general.edge_dock, EdgeDock::OFF);
+    assert!(legacy.config().general.autostart);
+    assert!(!legacy.config().general.window_snap);
+    let repaired_text = fs::read_to_string(&legacy_path).unwrap();
+    assert!(
+        repaired_text.contains("edge_dock = \"off\""),
+        "{repaired_text}"
+    );
+    assert!(
+        repaired_text.contains("custom_note = \"keep\""),
+        "{repaired_text}"
+    );
+
+    for (tag, body) in [
+        (
+            "edge-dock-invalid-str",
+            "[general]\nwindow_snap = false\nedge_dock = \"diagonal\"\n",
+        ),
+        (
+            "edge-dock-invalid-int",
+            "[general]\nwindow_snap = false\nedge_dock = 42\n",
+        ),
+    ] {
+        let path = temp_config(tag);
+        fs::write(&path, body).unwrap();
+        let store = ConfigStore::load(&path);
+        assert_eq!(store.config().general.edge_dock, EdgeDock::OFF, "{tag}");
+        assert!(!store.config().general.window_snap, "{tag}");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("edge_dock = \"off\""), "{tag}: {text}");
+    }
+}
+
+#[test]
+fn set_edge_dock_preserves_other_instances_and_global_keys() {
+    let path = temp_config("edge-dock-isolation");
+    let mut a = ConfigStore::load_for_instance(&path, 1);
+    let mut b = ConfigStore::load_for_instance(&path, 2);
+    b.set_image_folder(Some(r"D:\B 图库")).unwrap();
+    b.set_window_geometry(Some(500), Some(300), 640, 400)
+        .unwrap();
+    b.set_interval_secs(75).unwrap();
+    b.set_window_snap(false).unwrap();
+
+    a.set_edge_dock(EdgeDock::TOP_RIGHT).unwrap();
+
+    let fresh_b = ConfigStore::load_for_instance(&path, 2);
+    assert_eq!(fresh_b.config().general.edge_dock, EdgeDock::TOP_RIGHT);
+    assert!(!fresh_b.config().general.window_snap);
+    assert_eq!(fresh_b.config().playback.interval_secs, 75);
+    assert_eq!(fresh_b.config().image_folder.as_deref(), Some(r"D:\B 图库"));
+    assert_eq!(
+        (
+            fresh_b.config().window.x,
+            fresh_b.config().window.y,
+            fresh_b.config().window.width,
+            fresh_b.config().window.height
+        ),
+        (Some(500), Some(300), 640, 400)
     );
 }

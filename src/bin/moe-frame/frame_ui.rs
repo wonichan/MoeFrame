@@ -312,7 +312,11 @@ impl eframe::App for FrameApp {
                 // 条件为「本窗有基座属性，或有直接从属指向本
                 // 窗」（守菜单瘦身口径）；点击双向清属性（清本
                 // 窗基座 + 清直接从属指向本窗的基座），位置不变。
-                if self.snap_detach_available && ui.button("脱离吸附组").clicked() {
+                if moe_frame::edge_dock::snap_detach_menu_visible(
+                    self.snap_detach_available,
+                    self.edge_dock,
+                ) && ui.button("脱离吸附组").clicked()
+                {
                     menu_detach = true;
                     ui.close();
                 }

@@ -432,7 +432,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .unwrap_or(0);
             // 工单 05：只给相框窗口挂 WM_MOVING 子类化（拖动中实时
             // 吸附）；设置窗是另一个 HWND，不在此处、不挂。
-            snap_subclass::install(hwnd, host_init.window_snap);
+            snap_subclass::install(
+                hwnd,
+                moe_frame::edge_dock::effective_window_snap(
+                    host_init.window_snap,
+                    host_init.edge_dock,
+                ),
+            );
             // 窗口投影工单 02：剥掉 winit 恒置的边框样式，根除
             // DWM 按带框窗口画的整圈框架影（只给本窗、只此一
             // 次；子类化已挂好，其自研模态环接管剥样式后失效
@@ -496,6 +502,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 autostart_store: RegAutostartStore,
                 appearance: host_init.appearance,
                 window_snap: host_init.window_snap,
+                edge_dock: host_init.edge_dock,
+                edge_dock_startup_applied: false,
+                last_dock_outer_size: None,
                 move_targets: host_init.move_targets.clone(),
                 toast: None,
                 snap_detach_available: false,

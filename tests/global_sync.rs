@@ -9,6 +9,7 @@ mod common;
 
 use moe_frame::{
     config::{Animation, AppearanceMode, ConfigStore, MoveTarget, PlaybackMode},
+    edge_dock::EdgeDock,
     global_sync::{GlobalSettings, GlobalSyncState},
 };
 use std::{fs, path::PathBuf, time::SystemTime};
@@ -150,5 +151,25 @@ fn move_targets_changes_hot_sync_read_only_and_idempotently() {
         .apply_reloaded(b.reload_globals())
         .expect("排序与别名变化应被检出");
     assert_eq!(changed.move_targets, reordered);
+    assert_eq!(state.apply_reloaded(b.reload_globals()), None);
+}
+
+#[test]
+fn edge_dock_changes_hot_sync_read_only_and_idempotently() {
+    let path = temp_config("edge-dock");
+    let mut a = ConfigStore::load_for_instance(&path, 1);
+    let mut b = ConfigStore::load_for_instance(&path, 2);
+    b.set_image_folder(Some(r"D:\B 图库")).unwrap();
+    let mut state = GlobalSyncState::new(GlobalSettings::from_config(b.config()), None);
+
+    a.set_edge_dock(EdgeDock::BOTTOM_RIGHT).unwrap();
+    let bytes_before = fs::read(&path).unwrap();
+    let changed = state
+        .apply_reloaded(b.reload_globals())
+        .expect("贴边停靠变化应被检出");
+    assert_eq!(changed.edge_dock, EdgeDock::BOTTOM_RIGHT);
+    assert_eq!(b.config().image_folder.as_deref(), Some(r"D:\B 图库"));
+    assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
     assert_eq!(state.apply_reloaded(b.reload_globals()), None);
 }
