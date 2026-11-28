@@ -925,3 +925,46 @@ fn restore_default_with_edge_dock_active_resets_height_only_without_bottom_right
         ]
     );
 }
+
+#[test]
+fn passive_defer_window_pos_moves_while_edge_dock_active_debounce_without_echo_commands() {
+    // 伙伴相框在贴边停靠（及非零内距）下连续被触发方 DeferWindowPos 搬走：
+    // 仅重置防抖并在停稳后落盘最终位置，绝不反向发出 SetOuterPosition / SetInnerSize 回声。
+    let saved: GeometryRecord = (Some(1520), Some(0), 400, 360);
+    let mut m = machine(saved, Some(1.2), true);
+    let area = [0.0, 0.0, 1920.0, 1040.0];
+
+    let mut init = obs_with_insets([1520.0, 0.0], [400.0, 360.0], 0.0, UNEQUAL_INSETS);
+    init.work_area = Some(area);
+    init.edge_dock_active = true;
+    assert!(m.observe(&init).is_empty());
+
+    // 首次被动移位（伴随 peer 刚同步切入 edge_dock_active 语义的帧）：零尺寸/位置回声。
+    let mut move_1 = obs_with_insets([1520.0, 260.0], [400.0, 360.0], 0.2, UNEQUAL_INSETS);
+    move_1.work_area = Some(area);
+    move_1.edge_dock_active = true;
+    let cmd_1 = m.observe(&move_1);
+    assert!(sizes(&cmd_1).is_empty(), "{cmd_1:?}");
+    assert!(positions(&cmd_1).is_empty(), "{cmd_1:?}");
+    assert!(saves(&cmd_1).is_empty(), "{cmd_1:?}");
+    assert_eq!(m.settle_deadline_secs(), Some(0.8));
+
+    // 防抖结束前再次被另一触发方原子推移：重启计时，同样无回声命令。
+    let mut move_2 = obs_with_insets([1520.0, 420.0], [400.0, 360.0], 0.5, UNEQUAL_INSETS);
+    move_2.work_area = Some(area);
+    move_2.edge_dock_active = true;
+    let cmd_2 = m.observe(&move_2);
+    assert!(sizes(&cmd_2).is_empty(), "{cmd_2:?}");
+    assert!(positions(&cmd_2).is_empty(), "{cmd_2:?}");
+    assert!(saves(&cmd_2).is_empty(), "{cmd_2:?}");
+    assert_eq!(m.settle_deadline_secs(), Some(1.1));
+
+    let mut settled = obs_with_insets([1520.0, 420.0], [400.0, 360.0], 1.15, UNEQUAL_INSETS);
+    settled.work_area = Some(area);
+    settled.edge_dock_active = true;
+    let cmd_settled = m.observe(&settled);
+    assert!(sizes(&cmd_settled).is_empty(), "{cmd_settled:?}");
+    assert!(positions(&cmd_settled).is_empty(), "{cmd_settled:?}");
+    assert_eq!(saves(&cmd_settled), vec![(Some(1520), Some(420), 400, 360)]);
+    assert_eq!(m.settle_deadline_secs(), None);
+}

@@ -146,8 +146,7 @@ impl FrameApp {
                     self.apply_autostart(target);
                 }
                 SessionAction::ApplyEdgeDock(target) => {
-                    self.apply_edge_dock_value(ctx, target);
-                    self.sync.save_edge_dock(target);
+                    self.apply_edge_dock_initiator(ctx, target);
                 }
                 SessionAction::ApplyWindowSnap(target) => {
                     // 窗口吸附开关是宿主状态：改当前值并经 config_sync

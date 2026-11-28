@@ -438,6 +438,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     host_init.window_snap,
                     host_init.edge_dock,
                 ),
+                instance_number,
+                cc.egui_ctx.clone(),
             );
             // 窗口投影工单 02：剥掉 winit 恒置的边框样式，根除
             // DWM 按带框窗口画的整圈框架影（只给本窗、只此一
@@ -505,6 +507,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 edge_dock: host_init.edge_dock,
                 edge_dock_startup_applied: false,
                 last_dock_outer_size: None,
+                pending_dock_resize: None,
                 move_targets: host_init.move_targets.clone(),
                 toast: None,
                 snap_detach_available: false,

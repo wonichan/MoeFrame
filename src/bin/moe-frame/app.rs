@@ -98,6 +98,9 @@ pub(crate) struct FrameApp {
     /// 最近一次贴边停靠同步时的物理外框尺寸（宽, 高）：区分自身尺寸
     /// 落地微调与跨进程被动移位，避免被动位移回声。
     pub(crate) last_dock_outer_size: Option<[i32; 2]>,
+    /// 已下发 `ViewportCommand::InnerSize` 但尚未在 Win32 侧观测到新尺寸时的
+    /// 保护期（变尺寸前物理尺寸, 截止毫秒）：避免在尺寸落地前误触发旧尺寸回弹。
+    pub(crate) pending_dock_resize: Option<([i32; 2], u64)>,
     /// 常用移动目录列表（图片整理专题工单 02/03）：全局共享，启动自
     /// HostInit 读入，经右键「选择其他目录…」与设置窗维护写回，多开
     /// 实例通过 `poll_global_sync` 只读热同步。
@@ -243,7 +246,11 @@ impl FrameApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if self.edge_dock.is_active() {
-                        self.dock_single_frame(ctx, None);
+                        self.relayout_edge_dock_own_monitor(
+                            ctx,
+                            None,
+                            moe_frame::edge_dock::DockOrderMode::PreserveOrder,
+                        );
                         self.edge_dock_startup_applied = true;
                     }
                 }
@@ -390,18 +397,53 @@ impl FrameApp {
         self.sync_effective_window_snap();
     }
 
-    /// 贴边停靠模式的宿主落地（贴边停靠专题工单 01）：同步窗口吸附
-    /// 休眠镜像；开启时清理吸附菜单/锚边态并立即贴边。
-    pub(crate) fn apply_edge_dock_value(
+    /// 贴边停靠模式在设置窗触发方落地（ADR-0006）：先改本进程状态与
+    /// 窗口吸附休眠镜像，持久化到全局配置后再原子重排全部有可见相框的
+    /// 显示器，最后向全部伙伴（含隐藏窗）投递轻量唤醒消息。
+    pub(crate) fn apply_edge_dock_initiator(
         &mut self,
         ctx: &egui::Context,
         target: moe_frame::edge_dock::EdgeDock,
     ) {
         self.edge_dock = target;
         self.sync_effective_window_snap();
-        if self.edge_dock.is_active() && self.core.frame_visible() {
-            self.dock_single_frame(ctx, None);
-            self.edge_dock_startup_applied = true;
+        self.pending_dock_resize = None;
+        self.sync.save_edge_dock(target);
+        if self.edge_dock.is_active() {
+            self.relayout_edge_dock_all_monitors(
+                ctx,
+                moe_frame::edge_dock::DockOrderMode::ByPosition,
+            );
+            self.edge_dock_startup_applied = self.core.frame_visible();
+            if self.hwnd != 0 && self.core.frame_visible() {
+                // 促成下一帧及时观察原子摆位后的新外框坐标以进入防抖落盘。
+                ctx.request_repaint();
+            }
+        } else {
+            self.edge_dock_startup_applied = false;
+            self.last_dock_outer_size = None;
+        }
+        super::snap_enum::wake_edge_dock_partners(self.hwnd);
+    }
+
+    /// 贴边停靠模式经全局热同步只读落地（ADR-0006）：仅同步本进程模式、
+    /// 吸附休眠镜像与物理尺寸基线——可见伙伴已由触发方原子摆位，绝不反向
+    /// 触发回声重排、发唤醒消息或写回配置。
+    pub(crate) fn apply_edge_dock_from_sync(&mut self, target: moe_frame::edge_dock::EdgeDock) {
+        self.edge_dock = target;
+        self.sync_effective_window_snap();
+        self.pending_dock_resize = None;
+        if self.edge_dock.is_active() {
+            self.edge_dock_startup_applied = self.core.frame_visible();
+            self.last_dock_outer_size = if self.core.frame_visible() && self.hwnd != 0 {
+                super::snap_enum::partner_rect_physical(self.hwnd as u64)
+                    .map(|rect| [rect.width().round() as i32, rect.height().round() as i32])
+            } else {
+                None
+            };
+        } else {
+            self.edge_dock_startup_applied = false;
+            self.last_dock_outer_size = None;
         }
     }
 
@@ -440,7 +482,7 @@ impl FrameApp {
             self.apply_window_snap_value(globals.window_snap);
         }
         if globals.edge_dock != self.edge_dock {
-            self.apply_edge_dock_value(ctx, globals.edge_dock);
+            self.apply_edge_dock_from_sync(globals.edge_dock);
         }
         if globals.move_targets != self.move_targets {
             self.move_targets = globals.move_targets;

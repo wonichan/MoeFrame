@@ -714,4 +714,19 @@ mod tests {
             Some(Duration::from_millis(59_000))
         );
     }
+
+    #[test]
+    fn edge_dock_adds_zero_polling_wake_and_preserves_idle_zero_redraw() {
+        // ADR-0006：贴边停靠走触发方原子重排 + 轻量唤醒消息，不向 next_frame_delay
+        // 新增任何轮询间隔；暂停、可见且无到期任务时仍严格返回 None。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, None, None, 2_000),
+            None
+        );
+        // 仅当存在真实几何停稳截止时按截止唤醒，结束后重回 None。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, Some(2_600), None, None, 2_000),
+            Some(Duration::from_millis(600))
+        );
+    }
 }

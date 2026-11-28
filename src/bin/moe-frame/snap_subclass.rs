@@ -49,6 +49,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use eframe::egui;
 use moe_frame::modal_drag::{drag_rect, esc_press_edge, DragHit};
 use moe_frame::snap::{
     drag_partners_on_monitor, physical_snap_threshold, solve_drag_snap, DragSnapPartner,
@@ -96,6 +97,9 @@ static DRAG_SESSION: Mutex<Option<DragSession>> = Mutex::new(None);
 /// 重入同构。访问都在 UI 线程，AtomicBool 只为静态可 Sync。
 static MODAL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// 轻量唤醒消息收到时用于立即触发一帧重绘的 egui 上下文（ADR-0006）。
+static WAKEUP_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
 /// 一次原生拖动的会话状态：开始时枚举一次的伙伴（矩形每帧经
 /// GetWindowRect 刷新，与伙伴各自的显示器矩形事实成对保存，
 /// 供 WM_MOVING 每帧同屏过滤）、本次拖动的搬运集合（拖动开
@@ -127,19 +131,23 @@ pub(crate) fn set_solo_drag(solo: bool) {
 }
 
 /// 给相框窗口安装子类化（窗口创建后、装配 FrameApp 时调用一次）。
-pub(crate) fn install(hwnd: isize, enabled: bool) {
+pub(crate) fn install(hwnd: isize, enabled: bool, instance_number: u32, ctx: egui::Context) {
     if hwnd == 0 {
         return;
     }
     set_enabled(enabled);
+    snap_enum::write_instance_number(hwnd as usize as u64, instance_number);
+    if let Ok(mut guard) = WAKEUP_CTX.lock() {
+        *guard = Some(ctx);
+    }
     // SAFETY: hwnd 是本进程相框窗口的句柄（装配处经 raw-window-
     // handle 取得）。snap_subclass_proc 处理拖动消息
-    // （WM_ENTERSIZEMOVE / WM_MOVING / WM_EXITSIZEMOVE）并
-    // 拦截 WM_NCLBUTTONDOWN 的拖动/缩放命中码跑自研模态环
-    // （工单 02），其余消息一律经 DefSubclassProc 转发给
-    // winit 自有链；整体安全性不来自回调本身无 unsafe，而来
-    // 自各 unsafe 点的局部论证（RECT 改写、HDWP、属性读写、
-    // 模态环泵消息各自的 SAFETY 注记）。
+    // （WM_ENTERSIZEMOVE / WM_MOVING / WM_EXITSIZEMOVE）、轻量
+    // 唤醒消息，并拦截 WM_NCLBUTTONDOWN 的拖动/缩放命中码跑自研
+    // 模态环（工单 02），其余消息一律经 DefSubclassProc 转发给
+    // winit 自有链；整体安全性不来自回调本身无 unsafe，而来自各
+    // unsafe 点的局部论证（RECT 改写、HDWP、属性读写、模态环泵消息
+    // 各自的 SAFETY 注记）。
     unsafe {
         SetWindowSubclass(hwnd as HWND, Some(snap_subclass_proc), SUBCLASS_ID, 0);
     }
@@ -154,16 +162,19 @@ pub(crate) fn uninstall(hwnd: isize) {
     unsafe {
         RemoveWindowSubclass(hwnd as HWND, Some(snap_subclass_proc), SUBCLASS_ID);
     }
+    snap_enum::clear_instance_number(hwnd as usize as u64);
+    if let Ok(mut guard) = WAKEUP_CTX.lock() {
+        *guard = None;
+    }
     if let Ok(mut session) = DRAG_SESSION.lock() {
         *session = None;
     }
 }
 
 /// 子类化窗口过程：WM_ENTERSIZEMOVE / WM_MOVING / WM_EXITSIZEMOVE
-/// 三条消息做吸附处理；WM_NCLBUTTONDOWN 的拖动/缩放命中码被
-/// 拦截跑自研模态环（工单 02，吞掉不转发——转发给
-/// DefWindowProc 正是要避开的失效原生环）；WM_STYLECHANGED
-/// 做样式自愈（工单 03，处理完照常转发）；其余一律转发。
+/// 三条消息做吸附处理；贴边停靠轻量唤醒消息触发立即请求重绘；
+/// WM_NCLBUTTONDOWN 的拖动/缩放命中码被拦截跑自研模态环（工单 02）；
+/// WM_STYLECHANGED 做样式自愈（工单 03，处理完照常转发）；其余一律转发。
 unsafe extern "system" fn snap_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -172,6 +183,15 @@ unsafe extern "system" fn snap_subclass_proc(
     _uid: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    let wakeup_msg = snap_enum::edge_dock_wakeup_message();
+    if wakeup_msg != 0 && msg == wakeup_msg {
+        if let Ok(guard) = WAKEUP_CTX.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+        return 0;
+    }
     if msg == WM_NCLBUTTONDOWN {
         if let Some(hit) = DragHit::from_hit_code(wparam as i32) {
             run_modal_drag(hwnd, hit);

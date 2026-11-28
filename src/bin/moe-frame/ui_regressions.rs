@@ -162,6 +162,7 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
         edge_dock: host.edge_dock,
         edge_dock_startup_applied: false,
         last_dock_outer_size: None,
+        pending_dock_resize: None,
         move_targets: host.move_targets.clone(),
         toast: None,
         snap_detach_available: false,
@@ -809,6 +810,31 @@ fn settings_ui_renders_edge_dock_five_buttons_toggles_states_and_shows_dormant_s
     assert!(painted_text_center(&after_off, "贴边停靠开启时暂不生效").is_none());
     let disk = std::fs::read_to_string(&config_path).unwrap();
     assert!(disk.contains("edge_dock = \"off\""), "{disk}");
+
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn passive_global_sync_edge_dock_updates_state_without_writing_config() {
+    let (mut app, temp) = test_app("edge-dock-sync-readonly");
+    let config_path = temp.join("config.toml");
+    let before_bytes = std::fs::read(&config_path).unwrap();
+
+    app.snap_detach_available = true;
+    app.snap_anchor
+        .push(moe_frame::snap_follow::AnchorEdge::Left);
+    app.apply_edge_dock_from_sync(moe_frame::edge_dock::EdgeDock::TOP_RIGHT);
+
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::TOP_RIGHT);
+    assert!(app.edge_dock_startup_applied);
+    assert!(!app.snap_detach_available);
+    assert!(app.snap_anchor.is_empty());
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_bytes);
+
+    app.apply_edge_dock_from_sync(moe_frame::edge_dock::EdgeDock::OFF);
+    assert_eq!(app.edge_dock, moe_frame::edge_dock::EdgeDock::OFF);
+    assert!(!app.edge_dock_startup_applied);
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_bytes);
 
     let _ = std::fs::remove_dir_all(temp);
 }

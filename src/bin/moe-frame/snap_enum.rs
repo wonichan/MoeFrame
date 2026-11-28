@@ -17,9 +17,13 @@
 
 use moe_frame::{
     instance::process_alive,
-    snap::{is_partner_frame, CandidateWindow, DragSnapPartner, PartnerFrame, WindowRect},
+    snap::{
+        is_partner_frame, CandidateWindow, DragSnapPartner, PartnerFrame, WindowRect,
+        FRAME_WINDOW_TITLE,
+    },
     snap_group::{parse_base_prop, SnapPartner},
 };
+use std::sync::OnceLock;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, RECT},
@@ -32,8 +36,10 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            EnumWindows, GetPropA, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-            IsWindowVisible, PostMessageW, RemovePropA, SetPropA, WM_CLOSE,
+            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumWindows, GetPropA,
+            GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+            RegisterWindowMessageW, RemovePropA, SetPropA, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, WM_CLOSE,
         },
     },
 };
@@ -42,6 +48,63 @@ use windows_sys::Win32::{
 /// HWND。与工单 04 的退出请求标记 `MoeFrame.ExitAllRequested`
 /// 错开，互不干扰。值即基座窗口句柄（HANDLE）。
 const SNAP_BASE_PROP: &[u8] = b"MoeFrame.SnapBaseHwnd\0";
+
+/// 贴边停靠实例编号窗口属性名（贴边停靠专题工单 02）：由各相框
+/// 窗口在安装子类化时写入、退出卸载时清除，跨进程枚举单遍即可
+/// 读取实例编号，避免重复扫描锁文件目录。
+const INSTANCE_NUMBER_PROP: &[u8] = b"MoeFrame.InstanceNumber\0";
+
+/// 贴边停靠设置变更轻量唤醒消息（ADR-0006）：使用系统注册消息号
+/// 避免与 winit/eframe 内部 `WM_APP`/`WM_USER` 消息冲突。
+pub(crate) fn edge_dock_wakeup_message() -> u32 {
+    static MSG_ID: OnceLock<u32> = OnceLock::new();
+    *MSG_ID.get_or_init(|| {
+        let wide: Vec<u16> = "MoeFrame.EdgeDockSyncWakeup\0".encode_utf16().collect();
+        // SAFETY: wide 是以 '\0' 结尾的常量 UTF-16 字符串。
+        unsafe { RegisterWindowMessageW(wide.as_ptr()) }
+    })
+}
+
+/// 写入本相框窗口的实例编号属性。
+pub(crate) fn write_instance_number(hwnd_value: u64, number: u32) {
+    if hwnd_value == 0 || number == 0 {
+        return;
+    }
+    // SAFETY: hwnd_value 是本进程相框窗口句柄；属性值为非零实例编号。
+    unsafe {
+        let _ = SetPropA(
+            hwnd_value as usize as HWND,
+            INSTANCE_NUMBER_PROP.as_ptr(),
+            number as usize as HANDLE,
+        );
+    }
+}
+
+/// 清除本相框窗口的实例编号属性（退出卸载时清理）。
+pub(crate) fn clear_instance_number(hwnd_value: u64) {
+    if hwnd_value == 0 {
+        return;
+    }
+    // SAFETY: 同 write_instance_number；无属性时忽略返回。
+    unsafe {
+        let _ = RemovePropA(hwnd_value as usize as HWND, INSTANCE_NUMBER_PROP.as_ptr());
+    }
+}
+
+/// 读取任意相框窗口的实例编号属性（跨进程可读）。
+pub(crate) fn read_instance_number(hwnd_value: u64) -> Option<u32> {
+    if hwnd_value == 0 {
+        return None;
+    }
+    // SAFETY: 只读该窗口的公开属性；窗口已销毁或未设置时返回 null。
+    let raw = unsafe { GetPropA(hwnd_value as usize as HWND, INSTANCE_NUMBER_PROP.as_ptr()) };
+    let val = raw as usize;
+    if val == 0 {
+        None
+    } else {
+        u32::try_from(val).ok()
+    }
+}
 
 /// 读一扇窗口的基座属性（跨进程可读）：无属性为 None。纯解
 /// 析在库 snap_group::parse_base_prop，本层只做 Win32 读写。
@@ -148,8 +211,8 @@ pub(crate) fn drag_partner_infos(own_hwnd: isize) -> Vec<DragPartnerInfo> {
         .collect()
 }
 
-/// 一扇窗口所在显示器的物理矩形（rcMonitor 原值）。
-pub(crate) fn monitor_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
+/// 一扇窗口所在显示器的（显示器矩形，工作区矩形），均为 Win32 物理像素。
+pub(crate) fn monitor_and_work_area_physical(hwnd_value: u64) -> Option<(WindowRect, WindowRect)> {
     if hwnd_value == 0 {
         return None;
     }
@@ -167,14 +230,175 @@ pub(crate) fn monitor_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return None;
         }
-        let m = info.rcMonitor;
-        Some(WindowRect {
-            left: m.left as f32,
-            top: m.top as f32,
-            right: m.right as f32,
-            bottom: m.bottom as f32,
-        })
+        Some((
+            logical_rect(info.rcMonitor, 1.0),
+            logical_rect(info.rcWork, 1.0),
+        ))
     }
+}
+
+/// 一扇窗口所在显示器的物理矩形（rcMonitor 原值）。
+pub(crate) fn monitor_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
+    monitor_and_work_area_physical(hwnd_value).map(|(monitor, _)| monitor)
+}
+
+/// 贴边停靠跨进程枚举到的可见同类相框信息（全程物理像素）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EdgeDockWindow {
+    pub(crate) hwnd: u64,
+    pub(crate) instance_number: u32,
+    pub(crate) rect: WindowRect,
+    pub(crate) monitor: WindowRect,
+    pub(crate) work_area: WindowRect,
+}
+
+/// 校验并确认某句柄属于存活的同类 `MoeFrame` 相框窗口。
+fn verify_moe_frame_window(
+    hwnd: HWND,
+    own_exe: &str,
+    own_hwnd: isize,
+    require_visible: bool,
+) -> Option<u32> {
+    // SAFETY: hwnd 来自 EnumWindows 本次枚举；各 API 仅查询窗口与进程只读属性。
+    unsafe {
+        if hwnd as isize == own_hwnd {
+            return None;
+        }
+        if require_visible && IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        if window_title(hwnd) != FRAME_WINDOW_TITLE {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || !process_alive(pid) {
+            return None;
+        }
+        let candidate = CandidateWindow {
+            title: FRAME_WINDOW_TITLE.to_owned(),
+            exe_path: process_exe_path(pid),
+            owner_alive: true,
+            is_self_window: false,
+            rect: WindowRect::default(),
+            monitor: WindowRect::default(),
+            work_area: WindowRect::default(),
+        };
+        if is_partner_frame(&candidate, own_exe) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+/// 单遍枚举当前所有可见的同类 `MoeFrame` 相框（含本窗自身），产出物理像素矩形、
+/// 显示器/工作区矩形与实例编号（优先读窗口属性，缺失时回退锁文件）。
+pub(crate) fn visible_edge_dock_frames(app_dir: Option<&std::path::Path>) -> Vec<EdgeDockWindow> {
+    let Some(own_exe) = std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: 同 collect_window 的回调口径。
+    unsafe {
+        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
+    }
+    hwnds
+        .into_iter()
+        .filter_map(|hwnd| {
+            let pid = verify_moe_frame_window(hwnd, &own_exe, 0, true)?;
+            let hwnd_value = (hwnd as usize) as u64;
+            let rect = partner_rect_physical(hwnd_value)?;
+            let (monitor, work_area) = monitor_and_work_area_physical(hwnd_value)?;
+            let instance_number = read_instance_number(hwnd_value)
+                .or_else(|| {
+                    app_dir.and_then(|dir| {
+                        (1..=256)
+                            .find(|n| moe_frame::instance::lock_holder_pid(dir, *n) == Some(pid))
+                    })
+                })
+                .unwrap_or(0);
+            Some(EdgeDockWindow {
+                hwnd: hwnd_value,
+                instance_number,
+                rect,
+                monitor,
+                work_area,
+            })
+        })
+        .collect()
+}
+
+/// 使用 Win32 `BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos` 原子摆齐
+/// 同屏或多屏全部需要位移的相框（只改左上角物理坐标，不激活、不改 Z 序、不改尺寸）。
+pub(crate) fn apply_edge_dock_placements(moves: &[(u64, WindowRect)]) {
+    if moves.is_empty() {
+        return;
+    }
+    // SAFETY: 句柄来自本次枚举/本窗；DeferWindowPos 失败时会释放 HDWP，
+    // 此时直接中止，避免把无效句柄传给 EndDeferWindowPos。
+    unsafe {
+        let mut hdwp = BeginDeferWindowPos(moves.len() as i32);
+        if hdwp.is_null() {
+            return;
+        }
+        for (hwnd_value, rect) in moves {
+            let next = DeferWindowPos(
+                hdwp,
+                *hwnd_value as usize as HWND,
+                std::ptr::null_mut(),
+                rect.left.round() as i32,
+                rect.top.round() as i32,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+            if next.is_null() {
+                return;
+            }
+            hdwp = next;
+        }
+        let _ = EndDeferWindowPos(hdwp);
+    }
+}
+
+/// 向全部伙伴相框（含隐藏到托盘的不可见窗）投递轻量自定义唤醒消息（ADR-0006），
+/// 令休眠或暂停中的伙伴立即跑一帧完成全局配置只读热同步。
+pub(crate) fn wake_edge_dock_partners(own_hwnd: isize) -> usize {
+    if own_hwnd == 0 {
+        return 0;
+    }
+    let wakeup_msg = edge_dock_wakeup_message();
+    if wakeup_msg == 0 {
+        return 0;
+    }
+    let Some(own_exe) = std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+    else {
+        return 0;
+    };
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: 同 collect_window 的回调口径。
+    unsafe {
+        let _ = EnumWindows(Some(collect_window), &mut hwnds as *mut Vec<HWND> as LPARAM);
+    }
+    let mut sent = 0;
+    for hwnd in hwnds {
+        if verify_moe_frame_window(hwnd, &own_exe, own_hwnd, false).is_none() {
+            continue;
+        }
+        // SAFETY: hwnd 来自本次枚举且经过标题与 exe 校验；PostMessageW 异步投递不阻塞。
+        unsafe {
+            if PostMessageW(hwnd, wakeup_msg, 0, 0) != 0 {
+                sent += 1;
+            }
+        }
+    }
+    sent
 }
 
 /// 启动瞬间的活伙伴位置（审查修复 S4）：级联基点的原料——枚举
@@ -351,34 +575,9 @@ pub(crate) fn partner_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
     })
 }
 
-/// 一扇窗口所在显示器的工作区（物理像素，rcWork 原值）：
-/// MonitorFromWindow + GetMonitorInfoW，与 monitor_rect_physical
-/// 同路、只换取 rcWork。
+/// 一扇窗口所在显示器的工作区（物理像素，rcWork 原值）。
 pub(crate) fn work_area_rect_physical(hwnd_value: u64) -> Option<WindowRect> {
-    if hwnd_value == 0 {
-        return None;
-    }
-    // SAFETY: 同 monitor_rect_physical 的口径。
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd_value as usize as HWND, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            return None;
-        }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return None;
-        }
-        let w = info.rcWork;
-        Some(WindowRect {
-            left: w.left as f32,
-            top: w.top as f32,
-            right: w.right as f32,
-            bottom: w.bottom as f32,
-        })
-    }
+    monitor_and_work_area_physical(hwnd_value).map(|(_, work_area)| work_area)
 }
 
 /// 拟拖矩形所在显示器的矩形（物理像素，rcMonitor 原值）：
