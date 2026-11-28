@@ -1759,3 +1759,234 @@ fn pausing_from_the_tray_stops_the_hidden_slideshow() {
     assert!(!core.is_playing());
     assert_eq!(core.handle(Intent::Tick { now_ms: 60_000 }), vec![]);
 }
+
+// ---------- 右键图片整理：当前图已从磁盘移走 ----------
+
+#[test]
+fn removing_current_image_in_sequential_mode_loads_successor_and_recounts_interval() {
+    let (mut core, _) = showing_core(&["a.png", "b.png", "c.png"], 30);
+    // 先切到 b.png（t=10_000 完成）。
+    core.handle(Intent::NextRequested);
+    core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 10_000,
+    });
+    settle_transition(&mut core, 10_000);
+    assert_eq!(core.view(), View::Showing(img("b.png")));
+
+    // 移除当前图 b.png：立即按自然序后继加载 [c.png, a.png]。
+    assert_eq!(
+        core.handle(Intent::ImageRemoved { path: img("b.png") }),
+        vec![Effect::Load {
+            candidates: vec![img("c.png"), img("a.png")],
+        }]
+    );
+    assert_eq!(core.view(), View::Empty);
+
+    // 替代图加载完成直接提交（不起切换动画），落盘且从提交时刻重新计满一个间隔。
+    let effects = core.handle(Intent::LoadCompleted {
+        shown: Some(img("c.png")),
+        now_ms: 15_000,
+    });
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::StartTransition { .. })),
+        "replacement after removal must commit directly: {effects:?}"
+    );
+    assert_eq!(
+        effects,
+        vec![
+            Effect::Preload { path: img("a.png") },
+            Effect::SaveResumeState {
+                current: img("c.png"),
+                seen: vec![img("a.png"), img("c.png")],
+                history: vec![img("a.png"), img("b.png"), img("c.png")],
+            },
+        ]
+    );
+    assert_eq!(core.view(), View::Showing(img("c.png")));
+    assert_eq!(core.handle(Intent::Tick { now_ms: 44_999 }), vec![]);
+    assert_eq!(
+        core.handle(Intent::Tick { now_ms: 45_000 }),
+        vec![Effect::Load {
+            candidates: vec![img("a.png")],
+        }]
+    );
+}
+
+#[test]
+fn removing_current_image_in_random_mode_keeps_round_progress_and_history_skips_removed() {
+    let (mut core, _) = showing_core_mode(
+        &["a.png", "b.png", "c.png", "d.png"],
+        30,
+        PlaybackMode::Random,
+    );
+    core.handle(Intent::NextRequested);
+    core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 1_000,
+    });
+    settle_transition(&mut core, 1_000);
+    assert_eq!(core.view(), View::Showing(img("b.png")));
+
+    // 移除当前图 b.png：不清空已看进度 a.png，仅从未看集合 {c, d} 抽取。
+    let effects = core.handle(Intent::ImageRemoved { path: img("b.png") });
+    let [Effect::Load { candidates }] = effects.as_slice() else {
+        panic!("应立即发起替代图加载：{effects:?}");
+    };
+    let mut sorted = candidates.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec![img("c.png"), img("d.png")]);
+
+    let commit_effects = core.handle(Intent::LoadCompleted {
+        shown: Some(img("c.png")),
+        now_ms: 5_000,
+    });
+    assert!(commit_effects.contains(&Effect::SaveResumeState {
+        current: img("c.png"),
+        seen: vec![img("a.png"), img("c.png")],
+        history: vec![img("a.png"), img("b.png"), img("c.png")],
+    }));
+
+    // 回看上一张：历史保留 b.png，但回看候选自动跳过已不在图库的 b.png，直达 a.png。
+    assert_eq!(
+        core.handle(Intent::PrevRequested),
+        vec![Effect::Load {
+            candidates: vec![img("a.png")],
+        }]
+    );
+}
+
+#[test]
+fn removing_the_last_image_enters_empty_and_clears_resume_state() {
+    let (mut core, _) = showing_core(&["only.png"], 30);
+    assert_eq!(
+        core.handle(Intent::ImageRemoved {
+            path: img("only.png")
+        }),
+        vec![Effect::ClearResumeState]
+    );
+    assert_eq!(core.view(), View::Empty);
+    assert_eq!(core.next_deadline_ms(), None);
+    assert_eq!(core.handle(Intent::NextRequested), vec![]);
+    assert_eq!(core.handle(Intent::PrevRequested), vec![]);
+    assert_eq!(core.handle(Intent::Tick { now_ms: 999_999 }), vec![]);
+}
+
+#[test]
+fn removing_current_image_cancels_in_flight_load_and_transition_and_queued_nav() {
+    // 场景 1：导航加载在飞时移除当前图，立即规划替代图并取消旧在飞导航。
+    let (mut core, _) = showing_core(&["a.png", "b.png", "c.png"], 30);
+    core.handle(Intent::NextRequested);
+    assert_eq!(
+        core.handle(Intent::ImageRemoved { path: img("a.png") }),
+        vec![Effect::Load {
+            candidates: vec![img("b.png"), img("c.png")],
+        }]
+    );
+    let effects = core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 2_000,
+    });
+    assert!(effects.contains(&Effect::SaveResumeState {
+        current: img("b.png"),
+        seen: vec![img("b.png")],
+        history: vec![img("a.png"), img("b.png")],
+    }));
+    assert_eq!(core.view(), View::Showing(img("b.png")));
+
+    // 场景 2：切换动画在飞且存在排队导航时移除当前图，取消失效动画与排队，
+    // 滞后到达的 TransitionCompleted 必须被安全忽略。
+    let (mut core, _) = showing_core(&["a.png", "b.png", "c.png"], 30);
+    core.handle(Intent::NextRequested);
+    core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 1_000,
+    });
+    core.handle(Intent::PrevRequested);
+    assert_eq!(
+        core.handle(Intent::ImageRemoved { path: img("a.png") }),
+        vec![Effect::Load {
+            candidates: vec![img("b.png"), img("c.png")],
+        }]
+    );
+    assert_eq!(settle_transition(&mut core, 1_500), vec![]);
+    let commit = core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 2_000,
+    });
+    // 排队中的旧导航已被清掉，提交后不会再发起额外 Load。
+    assert!(!commit.iter().any(|e| matches!(e, Effect::Load { .. })));
+    assert_eq!(core.view(), View::Showing(img("b.png")));
+    assert_eq!(core.next_deadline_ms(), Some(32_000));
+}
+
+#[test]
+fn removing_non_current_or_unknown_path_is_safe_and_preserves_current_state() {
+    let (mut core, _) = showing_core(&["a.png", "b.png", "c.png"], 30);
+    // 未知路径：完全无副作用。
+    assert_eq!(
+        core.handle(Intent::ImageRemoved { path: img("z.png") }),
+        vec![]
+    );
+    assert_eq!(core.view(), View::Showing(img("a.png")));
+    assert_eq!(core.next_deadline_ms(), Some(30_000));
+
+    // 在飞切换动画指向的非当前图 b.png 被移走：取消失效动画、保持当前图 a.png 不被清空。
+    core.handle(Intent::NextRequested);
+    core.handle(Intent::LoadCompleted {
+        shown: Some(img("b.png")),
+        now_ms: 1_000,
+    });
+    let effects = core.handle(Intent::ImageRemoved { path: img("b.png") });
+    assert!(effects.contains(&Effect::Preload { path: img("c.png") }));
+    assert!(effects.contains(&Effect::SaveResumeState {
+        current: img("a.png"),
+        seen: vec![img("a.png")],
+        history: vec![img("a.png")],
+    }));
+    // 滞后到达的旧转场完成被忽略，当前图与原轮播计时均完好。
+    assert_eq!(settle_transition(&mut core, 1_500), vec![]);
+    assert_eq!(core.view(), View::Showing(img("a.png")));
+    assert_eq!(
+        core.handle(Intent::Tick { now_ms: 30_000 }),
+        vec![Effect::Load {
+            candidates: vec![img("c.png")],
+        }]
+    );
+
+    // 无图空状态下收到移除意图：安全无操作。
+    let mut empty = FrameCore::new(
+        CoreArgs {
+            saved_folder: None,
+            interval_secs: 30,
+            mode: PlaybackMode::Sequential,
+            animation: Animation::Curl,
+            resume: None,
+        },
+        test_thresholds(),
+    );
+    assert_eq!(
+        empty.handle(Intent::ImageRemoved { path: img("a.png") }),
+        vec![]
+    );
+    assert_eq!(empty.view(), View::Empty);
+}
+
+#[test]
+fn stale_load_for_a_removed_non_current_image_does_not_blank_the_frame() {
+    let (mut core, _) = showing_core(&["a.png", "b.png", "c.png"], 30);
+    core.handle(Intent::NextRequested);
+    // 导航在飞加载 b.png 期间，非当前图 b.png 被移除。
+    core.handle(Intent::ImageRemoved { path: img("b.png") });
+    // 旧加载回送了已移走的 b.png：按未命中安全收尾，保留当前图 a.png。
+    assert_eq!(
+        core.handle(Intent::LoadCompleted {
+            shown: Some(img("b.png")),
+            now_ms: 2_000,
+        }),
+        vec![]
+    );
+    assert_eq!(core.view(), View::Showing(img("a.png")));
+}

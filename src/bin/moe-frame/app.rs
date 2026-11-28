@@ -90,6 +90,13 @@ pub(crate) struct FrameApp {
     /// config_sync 写回；WM_MOVING 子类化回调经静态镜像读同一
     /// 值（关闭时不求解、不改矩形，见 snap_subclass）。
     pub(crate) window_snap: bool,
+    /// 常用移动目录列表（图片整理专题工单 02/03）：全局共享，启动自
+    /// HostInit 读入，经右键「选择其他目录…」与设置窗维护写回，多开
+    /// 实例通过 `poll_global_sync` 只读热同步。
+    pub(crate) move_targets: Vec<MoveTarget>,
+    /// 相框底部短暂轻提示（图片整理专题工单 01/02）：默认持续 1.5 秒，
+    /// 到期清除并恢复静止零重绘基线。
+    pub(crate) toast: Option<image_actions::Toast>,
     /// 菜单「脱离吸附组」的出现条件（工单 06 审查修复 F5 改
     /// 定）：本窗有基座属性，或有直接从属指向本窗；由 geometry
     /// 的锚边刷新每帧更新。
@@ -156,10 +163,7 @@ impl FrameApp {
                     self.pipeline.invalidate();
                     // 新一轮扫描开始：作废在飞加载，画面回到核心仍在显示的源图。
                     self.incoming = None;
-                    if let Some(viewport) = self.held_autoplay.take().and_then(|held| held.viewport)
-                    {
-                        self.geometry.set_image_aspect(viewport.previous_aspect);
-                    }
+                    self.clear_held_autoplay();
                     self.pipeline.drop_incoming();
                     // 在飞转场随之取消（核心在 ScanCompleted 同步清
                     // 掉其转场状态）：新图已作废，旧图继续显示。
@@ -285,6 +289,13 @@ fn log_frame_art_fallback(path: &std::path::Path, reason: &str) {
 }
 
 impl FrameApp {
+    /// 清理自动轮播暂存槽并按需还原未落地前的图片比例。
+    pub(crate) fn clear_held_autoplay(&mut self) {
+        if let Some(viewport) = self.held_autoplay.take().and_then(|held| held.viewport) {
+            self.geometry.set_image_aspect(viewport.previous_aspect);
+        }
+    }
+
     /// （重新）分析当前相框图路径：启动、每次切到自定义、选新图
     /// 三处共用。成功存分析结论待上传纹理；失败置回退并记一行
     /// 日志（不改已保存的模式与路径，不弹窗不崩溃）。
@@ -394,6 +405,9 @@ impl FrameApp {
         }
         if globals.window_snap != self.window_snap {
             self.apply_window_snap_value(globals.window_snap);
+        }
+        if globals.move_targets != self.move_targets {
+            self.move_targets = globals.move_targets;
         }
         // 核心播放三项：意图会回 Save 效果，同步路径逐项滤除后分发
         // （间隔的截止重计等行为副作用保留，只是不落盘）。

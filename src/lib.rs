@@ -15,6 +15,7 @@ pub mod frame_art;
 pub mod frame_layout;
 pub mod gesture;
 pub mod global_sync;
+pub mod image_ops;
 pub mod instance;
 pub mod level_guard;
 pub mod library;

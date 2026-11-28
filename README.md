@@ -68,7 +68,7 @@ MoeFrame 可以同时开多扇相框：再次运行 exe（或点托盘菜单「�
 | 拖动相框内容区 | 移动窗口 |
 | 拖八条边/四个角 | 等比缩放（窗口比例始终等于当前图片比例） |
 | 键盘 ← / → | 上一张 / 下一张 |
-| 右键 | 相框菜单：上一张、下一张、播放/暂停、脱离吸附组（本窗有基座属性或有直接从属指向本窗时出现）、置于顶层、置于底层、设置、退出（只退本实例） |
+| 右键 | 相框菜单：上一张、下一张、播放/暂停；有图时另显「移动图片」子菜单（常用移动目录与「选择其他目录…」）和「删除图片」（免确认移入回收站），无图隐藏；脱离吸附组（本窗有基座属性或有直接从属指向本窗时出现）、置于顶层、置于底层、设置、退出（只退本实例） |
 | Shift + 拖动 | 被拖的相框独自移动、脱离吸附组（松手后按新位置重新派生） |
 | 再次运行 exe | 新开一扇相框（认领新编号） |
 | 双击 | 用系统默认程序打开当前原图 |
@@ -102,13 +102,19 @@ MoeFrame 可以同时开多扇相框：再次运行 exe（或点托盘菜单「�
 点选即时生效并落盘；旧值 `slide` 打开时自动落到卷页，`fade` 保留为淡化，
 `none` 保留为无。
 
+**常用移动目录**（`[[move_targets]]`）在设置窗中统一管理：支持添加目录、编辑自定义别名、
+上下调整顺序与删除，改后即时落盘并跨实例热同步；右键「移动图片」子菜单按配置顺序显示
+（有别名显示别名，无别名显示末尾文件夹名，多个无别名重名时自动附带上级目录名区分），
+通过底部「选择其他目录…」移动成功后也会按路径去重自动追加到末尾。设置窗支持纵向滚动，
+条目增多时不截断。
+
 两个配置键目前保留但尚未生效：悬停暂停（`playback.pause_on_hover`）、
 显示文件名（`display.show_filename`）。
 
 ## 配置与日志
 
-- 配置：`%APPDATA%\MoeFrame\config.toml`（程序自动维护，也可以手改，重启生效）；多实例时每扇的图库与窗口几何存在 `[[instances]]` 实例段里（按编号区分，含「在运行」标记 `running`），外观 / 播放 / 通用是全局段、全实例共享并实时同步
-- 日志：`%APPDATA%\MoeFrame\moe_frame.log`（跳过坏图时会记下路径和原因）
+- 配置：`%APPDATA%\MoeFrame\config.toml`（程序自动维护，也可以手改，重启生效）；多实例时每扇的图库与窗口几何存在 `[[instances]]` 实例段里（按编号区分，含「在运行」标记 `running`），外观 / 播放 / 通用及常用移动目录（`[[move_targets]]`）为全局段、全实例共享并实时热同步
+- 日志：`%APPDATA%\MoeFrame\moe_frame.log`（跳过坏图及删除/移动图片失败时会记下路径和原因）
 - 开机自启：设置窗里勾选，写入当前用户的 Run 键；写入失败会回滚勾选状态
 
 ## 构建与检查
@@ -145,13 +151,14 @@ src/config.rs、config_sync.rs   配置读写与跨进程同步
 src/instance.rs、snap.rs、snap_follow.rs、snap_group.rs
                                 实例编号认领、窗口吸附判定/求解、锚边变尺寸与吸附组方向关系/领队计划的纯逻辑
 src/global_sync.rs               全局设置跨实例同步的纯判定
+src/image_ops.rs                 图片删除/移动、同名冲突、跨盘回退与常用目录展示名消歧的纯逻辑
 src/library.rs、loading.rs      图库扫描与解码
 src/display.rs、display_data.rs 显示数据与共享帧
 src/transition_ambient.rs       切换动画纯计算（fit/进度/曲线与百叶帘、墨晕、像素）
 src/window_geom.rs              窗口位置/尺寸与 DPI 恢复
 src/diagnostics.rs              真实文件日志与窗口观测
 src/bin/moe-frame.rs            正式相框入口：main、日志、配置装载
-src/bin/moe-frame/              宿主分模块：app、frame_ui、settings_ui、input、geometry、
+src/bin/moe-frame/              宿主分模块：app、frame_ui、settings_ui、image_actions、input、geometry、
                                 tray、texture、autostart_store、snap_enum、snap_subclass、instance_launch、
                                 ui_regressions
 src/bin/window-validation/      08 验证程序与 Win32 观测

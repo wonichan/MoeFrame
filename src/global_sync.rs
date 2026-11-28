@@ -9,15 +9,15 @@
 //! 单实例静止时靠 incidental 帧），不新增定时器、不把静止零重绘顶
 //! 成常开。stat 本身只是一次元数据查询，成本可忽略。
 
-use crate::config::{Animation, AppearanceMode, BuiltinFrame, Config, PlaybackMode};
+use crate::config::{Animation, AppearanceMode, BuiltinFrame, Config, MoveTarget, PlaybackMode};
 use std::time::SystemTime;
 
 /// 全局段的一份快照：跨实例同步的比较与应用都以它为单位。含
 /// recursive 与 general 里的续播状态之外的全部全局键——快照求全
 /// 是为了「全局段变没变」的判定不漏项；宿主实际应用的只是它持有
-/// 的那部分（外观、画框、相框图、窗口吸附开关与核心的播放三项），
-/// autostart 以注册表实际状态为准（工单 21 口径）、续播状态归各
-/// 实例自己的显示流程，都不在同步应用之列。
+/// 的那部分（外观、画框、相框图、窗口吸附开关、常用移动目录与核心
+/// 的播放三项），autostart 以注册表实际状态为准（工单 21 口径）、
+/// 续播状态归各实例自己的显示流程，都不在同步应用之列。
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalSettings {
     pub recursive: bool,
@@ -33,6 +33,8 @@ pub struct GlobalSettings {
     pub frame_art: Option<String>,
     pub autostart: bool,
     pub window_snap: bool,
+    /// 常用移动目录列表（图片整理专题工单 02）：全实例共享并只读热同步。
+    pub move_targets: Vec<MoveTarget>,
 }
 
 impl GlobalSettings {
@@ -50,6 +52,7 @@ impl GlobalSettings {
             frame_art: config.display.frame_art.clone(),
             autostart: config.general.autostart,
             window_snap: config.general.window_snap,
+            move_targets: config.move_targets.clone(),
         }
     }
 }

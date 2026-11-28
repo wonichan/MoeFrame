@@ -283,6 +283,68 @@ pub struct GeneralConfig {
     pub history: Vec<String>,
 }
 
+/// 常用移动目录条目（图片整理专题工单 02）：全局共享，按配置顺序
+/// 展示在相框右键「移动图片」子菜单与设置窗中；`alias` 为空时由
+/// 展示层按目录名（含重名上级消歧）生成显示文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveTarget {
+    pub path: String,
+    pub alias: Option<String>,
+}
+
+/// 规范化常用移动目录路径用于去重与相等比较（单一出处委托给
+/// `crate::image_ops::normalize_path_key`：Windows 大小写不敏感、
+/// 统一斜杠方向、兼容 `\\?\` 与 `\\?\UNC\` 前缀、折叠重复斜杠与
+/// `.`/`..`、去掉非根目录的尾部路径分隔符）。
+pub fn normalize_move_target_path(path: &str) -> String {
+    crate::image_ops::normalize_path_key(path)
+}
+
+/// 两条常用移动目录路径在 Windows 规范化口径下是否指代同一目录。
+pub fn move_target_path_eq(a: &str, b: &str) -> bool {
+    normalize_move_target_path(a) == normalize_move_target_path(b)
+}
+
+/// 清洗常用移动目录的自定义别名：去首尾空白，空串或纯空白返回 None。
+pub fn normalize_move_target_alias(alias: Option<&str>) -> Option<String> {
+    alias
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// 按规范化路径去重追加常用移动目录（供右键「选择其他目录…」与
+/// 设置窗「添加目录…」共用）：空路径或与已有条目路径等价时不追加
+/// 并返回 false；成功追加到末尾返回 true。
+pub fn append_move_target(targets: &mut Vec<MoveTarget>, path: &str, alias: Option<&str>) -> bool {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        return false;
+    }
+    let key = normalize_move_target_path(trimmed_path);
+    if targets
+        .iter()
+        .any(|existing| normalize_move_target_path(&existing.path) == key)
+    {
+        return false;
+    }
+    targets.push(MoveTarget {
+        path: trimmed_path.to_owned(),
+        alias: normalize_move_target_alias(alias),
+    });
+    true
+}
+
+/// 清洗一份常用移动目录列表：丢弃空或纯空白路径、裁剪路径与别名
+/// 首尾空白（纯空白别名清为 None）、按规范化路径去重并保留先出现项。
+pub fn sanitize_move_targets(targets: &[MoveTarget]) -> Vec<MoveTarget> {
+    let mut cleaned = Vec::with_capacity(targets.len());
+    for target in targets {
+        append_move_target(&mut cleaned, &target.path, target.alias.as_deref());
+    }
+    cleaned
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// 本实例的图库：取自本实例的实例段，不是全局字段。
@@ -298,6 +360,9 @@ pub struct Config {
     pub playback: PlaybackConfig,
     pub display: DisplayConfig,
     pub general: GeneralConfig,
+    /// 常用移动目录列表（图片整理专题工单 02）：全局共享，对应顶层
+    /// `[[move_targets]]` 表数组；老配置缺失此段时默认为空向量。
+    pub move_targets: Vec<MoveTarget>,
 }
 
 impl Default for Config {
@@ -332,6 +397,7 @@ impl Default for Config {
                 round_seen: Vec::new(),
                 history: Vec::new(),
             },
+            move_targets: Vec::new(),
         }
     }
 }
@@ -498,7 +564,7 @@ impl ConfigStore {
     }
 
     /// 全局同步的只读重读（多实例吸附专题工单 04）：重读磁盘当前
-    /// 文档，只把全局段（recursive / playback / display / general）
+    /// 文档，只把全局段（recursive / playback / display / general / move_targets）
     /// 的新值换进内存视图并返回全局快照；任何实例段（图库、几何、
     /// 在运行标记）与实例段快照一律不碰，本方法永不写回磁盘——
     /// 盘上文档的字段修复只在内存副本上做，落盘仍归各实例自己的
@@ -512,9 +578,25 @@ impl ConfigStore {
                 self.config.playback = fresh.playback;
                 self.config.display = fresh.display;
                 self.config.general = fresh.general;
+                self.config.move_targets = fresh.move_targets;
             }
         }
         crate::global_sync::GlobalSettings::from_config(&self.config)
+    }
+
+    /// 保存常用移动目录列表（图片整理专题工单 02）：只改全局段的
+    /// `[[move_targets]]`（空列表时移除该键保持文件整洁），严格走
+    /// 重读磁盘再单点改写纪律，不触碰实例段与其他全局键。
+    pub fn set_move_targets(&mut self, targets: &[MoveTarget]) -> io::Result<()> {
+        let cleaned = sanitize_move_targets(targets);
+        self.update(|document, config| {
+            let root = document.as_table_mut();
+            root.remove("move_targets");
+            if !cleaned.is_empty() {
+                root["move_targets"] = move_targets_item(&cleaned);
+            }
+            config.move_targets = cleaned;
+        })
     }
 
     /// 保存窗口几何（工单 20）：位置与尺寸跨启动恢复；x/y 为 None 时
@@ -793,6 +875,7 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
         general_table["history"] = string_array_item(&history);
         *repaired = true;
     }
+    let move_targets = repair_move_targets(root, repaired);
 
     Config {
         image_folder,
@@ -823,7 +906,170 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
             round_seen,
             history,
         },
+        move_targets,
     }
+}
+
+/// 常用移动目录表数组（`[[move_targets]]`）的字段级修复：
+/// - 老配置缺失此段时默认为空向量，不标记 repaired；
+/// - 丢弃非表、缺 `path`、空或纯空白 `path` 的坏项并标记 repaired；
+/// - `alias` 非字符串或纯空白清为 None，有值则 trim 保留并按需标记 repaired；
+/// - 重复路径（Windows 大小写不敏感、去掉非根目录尾部路径分隔符比较）
+///   保留先出现的一项并标记 repaired。
+fn repair_move_targets(root: &mut Table, repaired: &mut bool) -> Vec<MoveTarget> {
+    let Some(item) = root.get("move_targets") else {
+        return Vec::new();
+    };
+    match item {
+        Item::ArrayOfTables(_) => {
+            let array = root["move_targets"]
+                .as_array_of_tables_mut()
+                .expect("checked ArrayOfTables");
+            let mut targets: Vec<MoveTarget> = Vec::new();
+            let mut seen_keys: Vec<String> = Vec::new();
+            let mut index = 0;
+            while index < array.len() {
+                let entry = array.get_mut(index).expect("index within array");
+                let raw_path = entry.get("path").and_then(Item::as_str).map(str::to_owned);
+                let Some(raw_path) = raw_path else {
+                    array.remove(index);
+                    *repaired = true;
+                    continue;
+                };
+                let trimmed_path = raw_path.trim();
+                if trimmed_path.is_empty() {
+                    array.remove(index);
+                    *repaired = true;
+                    continue;
+                }
+                let key = normalize_move_target_path(trimmed_path);
+                if seen_keys.contains(&key) {
+                    array.remove(index);
+                    *repaired = true;
+                    continue;
+                }
+                if trimmed_path != raw_path {
+                    entry["path"] = value(trimmed_path);
+                    *repaired = true;
+                }
+                let alias = match entry.get("alias") {
+                    None => None,
+                    Some(item) => match item.as_str() {
+                        Some(raw_alias) => {
+                            let trimmed_alias = raw_alias.trim();
+                            if trimmed_alias.is_empty() {
+                                entry.remove("alias");
+                                *repaired = true;
+                                None
+                            } else {
+                                let owned = trimmed_alias.to_owned();
+                                if trimmed_alias != raw_alias {
+                                    entry["alias"] = value(owned.as_str());
+                                    *repaired = true;
+                                }
+                                Some(owned)
+                            }
+                        }
+                        None => {
+                            entry.remove("alias");
+                            *repaired = true;
+                            None
+                        }
+                    },
+                };
+                seen_keys.push(key);
+                targets.push(MoveTarget {
+                    path: trimmed_path.to_owned(),
+                    alias,
+                });
+                index += 1;
+            }
+            if targets.is_empty() {
+                root.remove("move_targets");
+            }
+            targets
+        }
+        Item::Value(toml_edit::Value::Array(array)) => {
+            let mut targets: Vec<MoveTarget> = Vec::new();
+            let mut seen_keys: Vec<String> = Vec::new();
+            let mut section_repaired = false;
+            for elem in array.iter() {
+                let Some(inline) = elem.as_inline_table() else {
+                    section_repaired = true;
+                    continue;
+                };
+                let Some(raw_path) = inline.get("path").and_then(toml_edit::Value::as_str) else {
+                    section_repaired = true;
+                    continue;
+                };
+                let trimmed_path = raw_path.trim();
+                if trimmed_path.is_empty() {
+                    section_repaired = true;
+                    continue;
+                }
+                let key = normalize_move_target_path(trimmed_path);
+                if seen_keys.contains(&key) {
+                    section_repaired = true;
+                    continue;
+                }
+                if trimmed_path != raw_path {
+                    section_repaired = true;
+                }
+                let alias = match inline.get("alias") {
+                    None => None,
+                    Some(val) => match val.as_str() {
+                        Some(raw_alias) => {
+                            let trimmed_alias = raw_alias.trim();
+                            if trimmed_alias.is_empty() {
+                                section_repaired = true;
+                                None
+                            } else {
+                                if trimmed_alias != raw_alias {
+                                    section_repaired = true;
+                                }
+                                Some(trimmed_alias.to_owned())
+                            }
+                        }
+                        None => {
+                            section_repaired = true;
+                            None
+                        }
+                    },
+                };
+                seen_keys.push(key);
+                targets.push(MoveTarget {
+                    path: trimmed_path.to_owned(),
+                    alias,
+                });
+            }
+            if section_repaired {
+                *repaired = true;
+                root.remove("move_targets");
+                if !targets.is_empty() {
+                    root["move_targets"] = move_targets_item(&targets);
+                }
+            }
+            targets
+        }
+        _ => {
+            root.remove("move_targets");
+            *repaired = true;
+            Vec::new()
+        }
+    }
+}
+
+fn move_targets_item(targets: &[MoveTarget]) -> Item {
+    let mut array = toml_edit::ArrayOfTables::new();
+    for target in targets {
+        let mut entry = Table::new();
+        entry["path"] = value(target.path.as_str());
+        if let Some(alias) = &target.alias {
+            entry["alias"] = value(alias.as_str());
+        }
+        array.push(entry);
+    }
+    Item::ArrayOfTables(array)
 }
 
 /// 一个 window 表的字段修复（顶层迁移源与实例段共用）：x/y 非整数

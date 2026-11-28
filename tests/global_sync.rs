@@ -8,7 +8,7 @@
 mod common;
 
 use moe_frame::{
-    config::{Animation, AppearanceMode, ConfigStore, PlaybackMode},
+    config::{Animation, AppearanceMode, ConfigStore, MoveTarget, PlaybackMode},
     global_sync::{GlobalSettings, GlobalSyncState},
 };
 use std::{fs, path::PathBuf, time::SystemTime};
@@ -100,4 +100,55 @@ fn sync_reload_does_not_write_back_to_disk() {
         bytes_before,
         "同步是只读应用，不得触发写回"
     );
+}
+
+#[test]
+fn move_targets_changes_hot_sync_read_only_and_idempotently() {
+    let path = temp_config("move-targets");
+    let mut a = ConfigStore::load_for_instance(&path, 1);
+    let mut b = ConfigStore::load_for_instance(&path, 2);
+    b.set_image_folder(Some(r"D:\B 图库")).unwrap();
+    let mut state = GlobalSyncState::new(GlobalSettings::from_config(b.config()), None);
+
+    // A 新增常用移动目录：B 只读重读检出变化且不写回、不动 B 的实例段。
+    let first = vec![
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: Some("精选".to_owned()),
+        },
+        MoveTarget {
+            path: r"E:\角色".to_owned(),
+            alias: None,
+        },
+    ];
+    a.set_move_targets(&first).unwrap();
+    let bytes_before = fs::read(&path).unwrap();
+    let reloaded = b.reload_globals();
+    let changed = state
+        .apply_reloaded(reloaded)
+        .expect("常用移动目录变化应被检出");
+    assert_eq!(changed.move_targets, first);
+    assert_eq!(b.config().image_folder.as_deref(), Some(r"D:\B 图库"));
+    assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+    // 幂等忽略：未再改动时重读返回 None。
+    assert_eq!(state.apply_reloaded(b.reload_globals()), None);
+
+    // A 调整顺序与别名：B 再次检出变化。
+    let reordered = vec![
+        MoveTarget {
+            path: r"E:\角色".to_owned(),
+            alias: Some("人物".to_owned()),
+        },
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: None,
+        },
+    ];
+    a.set_move_targets(&reordered).unwrap();
+    let changed = state
+        .apply_reloaded(b.reload_globals())
+        .expect("排序与别名变化应被检出");
+    assert_eq!(changed.move_targets, reordered);
+    assert_eq!(state.apply_reloaded(b.reload_globals()), None);
 }

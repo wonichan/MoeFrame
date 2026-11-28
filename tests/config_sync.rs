@@ -7,7 +7,9 @@ mod common;
 use common::temp_root;
 use moe_frame::{
     autostart::AutostartStore,
-    config::{Animation, AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, PlaybackMode},
+    config::{
+        Animation, AppearanceMode, BuiltinFrame, ConfigStore, FramePreset, MoveTarget, PlaybackMode,
+    },
     config_sync::ConfigSync,
 };
 use std::{
@@ -446,4 +448,62 @@ fn window_snap_flows_through_startup_and_mirror_writes() {
     let mut registry = FakeStore::default();
     let (_sync, package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
     assert!(!package.host.window_snap, "重读后按落盘值");
+}
+
+#[test]
+fn move_targets_flow_through_startup_and_mirror_writes() {
+    let root = temp_root("config-sync", "move-targets");
+    let (config_path, log_path) = paths(&root);
+    let initial = vec![MoveTarget {
+        path: r"D:\收藏".to_owned(),
+        alias: Some("精选".to_owned()),
+    }];
+    {
+        let mut store = ConfigStore::load(&config_path);
+        store.set_move_targets(&initial).expect("seed");
+    }
+    let mut registry = FakeStore::default();
+    let (mut sync, package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
+    assert_eq!(package.host.move_targets, initial);
+
+    let updated = vec![
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: Some("精选".to_owned()),
+        },
+        MoveTarget {
+            path: r"E:\壁纸".to_owned(),
+            alias: None,
+        },
+    ];
+    sync.save_move_targets(&updated);
+    let config = ConfigStore::load(&config_path).config().clone();
+    assert_eq!(config.move_targets, updated);
+
+    sync.save_move_targets(&[]);
+    let config = ConfigStore::load(&config_path).config().clone();
+    assert!(config.move_targets.is_empty());
+}
+
+#[test]
+fn save_move_targets_failure_logs_one_line_without_blocking() {
+    let root = temp_root("config-sync", "move-targets-failure");
+    let (config_path, log_path) = paths(&root);
+    seed_config(&config_path);
+    let mut registry = FakeStore {
+        actual: true,
+        ..Default::default()
+    };
+    let (mut sync, _package) = ConfigSync::startup(&config_path, &log_path, &mut registry);
+    std::fs::remove_file(&config_path).expect("remove config");
+    std::fs::create_dir(&config_path).expect("occupy path with a directory");
+
+    sync.save_move_targets(&[MoveTarget {
+        path: r"D:\目标".to_owned(),
+        alias: None,
+    }]);
+    let log = std::fs::read_to_string(&log_path).expect("log written");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "失败记一行：{log}");
+    assert!(lines[0].contains("move_targets"), "{}", lines[0]);
 }

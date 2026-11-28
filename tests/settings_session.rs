@@ -4,7 +4,7 @@
 //! 原 tests/settings_draft.rs 的结算用例已改走本 interface 表达。
 
 use moe_frame::{
-    config::{Animation, AppearanceMode, BuiltinFrame, FramePreset, PlaybackMode},
+    config::{Animation, AppearanceMode, BuiltinFrame, FramePreset, MoveTarget, PlaybackMode},
     settings_session::{
         EffectiveValues, Field, OpenDecision, Picks, SessionAction, SettingsSession,
     },
@@ -19,6 +19,7 @@ fn effective() -> EffectiveValues {
         appearance: AppearanceMode::Builtin,
         frame: BuiltinFrame::default(),
         window_snap: true,
+        move_targets: Vec::new(),
     }
 }
 
@@ -493,5 +494,334 @@ fn window_snap_pick_applies_once_with_same_value_guard() {
     assert_eq!(
         session.end_frame(picks, true),
         vec![SessionAction::ApplyWindowSnap(true)]
+    );
+}
+
+// ---------- 常用移动目录管理（图片整理专题工单 03） ----------
+
+fn sample_targets() -> Vec<MoveTarget> {
+    vec![
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: None,
+        },
+        MoveTarget {
+            path: r"E:\壁纸".to_owned(),
+            alias: Some("风景".to_owned()),
+        },
+        MoveTarget {
+            path: r"F:\待整理".to_owned(),
+            alias: Some("临时".to_owned()),
+        },
+    ]
+}
+
+fn effective_with_targets(targets: Vec<MoveTarget>) -> EffectiveValues {
+    EffectiveValues {
+        move_targets: targets,
+        ..effective()
+    }
+}
+
+#[test]
+fn move_target_pick_vetoes_pending_commits_and_same_frame_blur() {
+    // 上一帧 Path 失焦待结算，本帧点「添加目录…」：否决待结算，保留草稿文字。
+    let mut session = opened();
+    *session.path_text_mut() = r"E:\未提交路径".to_owned();
+    session.note_blur(Field::Path);
+    assert_eq!(frame(&mut session, no_picks()), vec![]);
+    let picks = Picks {
+        move_target_pick: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        frame(&mut session, picks),
+        vec![SessionAction::PickMoveTarget]
+    );
+    assert_eq!(session.path_text(), r"E:\未提交路径");
+    assert_eq!(frame(&mut session, no_picks()), vec![]);
+
+    // 同帧 Seconds 失焦 + 点「添加目录…」：同样丢弃本次失焦。
+    let mut session = opened();
+    *session.seconds_text_mut() = "90".to_owned();
+    session.note_blur(Field::Seconds);
+    let picks = Picks {
+        move_target_pick: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        frame(&mut session, picks),
+        vec![SessionAction::PickMoveTarget]
+    );
+    assert_eq!(session.seconds_text(), "90");
+    assert_eq!(frame(&mut session, no_picks()), vec![]);
+}
+
+#[test]
+fn move_target_alias_edit_clear_and_same_value_guard() {
+    let eff = effective_with_targets(sample_targets());
+    let mut session = SettingsSession::new();
+    assert_eq!(session.open_requested(&eff), OpenDecision::Opened);
+    assert_eq!(session.move_target_count(), 3);
+    assert_eq!(session.move_target_alias_text(0), Some(""));
+    assert_eq!(session.move_target_alias_text(1), Some("风景"));
+
+    // 修改第 0 条别名（含首尾空白）：trim 后产出动作，同值再提交无动作。
+    *session.move_target_alias_text_mut(0).unwrap() = "  精选  ".to_owned();
+    session.begin_frame(&eff);
+    let actions = session.end_frame(
+        Picks {
+            move_target_alias_commit: Some(0),
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(
+        actions,
+        vec![SessionAction::UpdateMoveTargetAlias {
+            index: 0,
+            alias: Some("精选".to_owned()),
+        }]
+    );
+    assert_eq!(session.move_target_alias_text(0), Some("精选"));
+
+    // 宿主写回生效后的下一帧，同值提交被守卫吞掉。
+    let mut eff_after = eff.clone();
+    eff_after.move_targets[0].alias = Some("精选".to_owned());
+    session.begin_frame(&eff_after);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_alias_commit: Some(0),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![]
+    );
+
+    // 清空第 1 条别名（纯空白）：回退为 None。
+    *session.move_target_alias_text_mut(1).unwrap() = "   ".to_owned();
+    session.begin_frame(&eff_after);
+    let actions = session.end_frame(
+        Picks {
+            move_target_alias_commit: Some(1),
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(
+        actions,
+        vec![SessionAction::UpdateMoveTargetAlias {
+            index: 1,
+            alias: None,
+        }]
+    );
+    assert_eq!(session.move_target_alias_text(1), Some(""));
+}
+
+#[test]
+fn move_target_reorder_and_remove_respect_bounds_and_same_frame_delete() {
+    let eff = effective_with_targets(sample_targets());
+    let mut session = SettingsSession::new();
+    session.open_requested(&eff);
+
+    // 边界守卫：首项上移、末项下移、越界删除均无动作。
+    session.begin_frame(&eff);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_up: Some(0),
+                move_target_down: Some(2),
+                move_target_remove: Some(5),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![]
+    );
+
+    // 合法上移第 1 项。
+    session.begin_frame(&eff);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_up: Some(1),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![SessionAction::MoveTargetUp(1)]
+    );
+    let mut eff_swapped = eff.clone();
+    eff_swapped.move_targets.swap(0, 1);
+
+    // 合法下移第 0 项。
+    session.begin_frame(&eff_swapped);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_down: Some(0),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![SessionAction::MoveTargetDown(0)]
+    );
+
+    // 编辑第 2 项别名并同帧删除第 2 项：跳过别名提交，只产出删除动作。
+    session.begin_frame(&eff);
+    *session.move_target_alias_text_mut(2).unwrap() = "将删".to_owned();
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_alias_commit: Some(2),
+                move_target_remove: Some(2),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![SessionAction::RemoveMoveTarget(2)]
+    );
+}
+
+#[test]
+fn external_move_targets_hot_sync_updates_list_and_baselines_without_rollback() {
+    let initial = effective_with_targets(vec![
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: None,
+        },
+        MoveTarget {
+            path: r"E:\壁纸".to_owned(),
+            alias: Some("旧名".to_owned()),
+        },
+    ]);
+    let mut session = SettingsSession::new();
+    session.open_requested(&initial);
+
+    // 用户正在输入第 0 条的未提交草稿。
+    *session.move_target_alias_text_mut(0).unwrap() = "正在输入".to_owned();
+
+    // 另一实例热同步追加第 3 条、同时修改第 1 条别名：
+    // 第 0 条基线未变保留在输草稿；第 1 条按外部新值刷新；第 2 条播种新基线。
+    let synced = effective_with_targets(vec![
+        MoveTarget {
+            path: r"D:\收藏".to_owned(),
+            alias: None,
+        },
+        MoveTarget {
+            path: r"E:\壁纸".to_owned(),
+            alias: Some("远端新名".to_owned()),
+        },
+        MoveTarget {
+            path: r"G:\新增".to_owned(),
+            alias: Some("热同步".to_owned()),
+        },
+    ]);
+    session.begin_frame(&synced);
+    assert_eq!(session.move_target_count(), 3);
+    assert_eq!(session.move_target_alias_text(0), Some("正在输入"));
+    assert_eq!(session.move_target_alias_text(1), Some("远端新名"));
+    assert_eq!(session.move_target_alias_text(2), Some("热同步"));
+
+    // 对外部改过的第 1 条触发提交：草稿已与外部基线对齐，绝不回滚旧名。
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_alias_commit: Some(1),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![]
+    );
+
+    // 外部重排并删掉第 1 条：草稿随规范化路径重排对齐。
+    let reordered = effective_with_targets(vec![
+        MoveTarget {
+            path: r"G:\新增".to_owned(),
+            alias: Some("热同步".to_owned()),
+        },
+        MoveTarget {
+            path: r"d:/收藏/".to_owned(),
+            alias: None,
+        },
+    ]);
+    session.begin_frame(&reordered);
+    assert_eq!(session.move_target_count(), 2);
+    assert_eq!(session.move_target_alias_text(0), Some("热同步"));
+    assert_eq!(session.move_target_alias_text(1), Some("正在输入"));
+}
+
+#[test]
+fn close_discards_uncommitted_move_target_alias_and_reopen_reseeds() {
+    let eff = effective_with_targets(sample_targets());
+    let mut session = SettingsSession::new();
+    session.open_requested(&eff);
+    *session.move_target_alias_text_mut(0).unwrap() = "未保存".to_owned();
+
+    // 按 Esc / 点关闭按钮时即便伴随失焦也不提交别名。
+    session.begin_frame(&eff);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_alias_commit: Some(0),
+                close: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![SessionAction::CloseWindow]
+    );
+    assert!(!session.is_open());
+
+    // 重开后按生效值重新播种。
+    assert_eq!(session.open_requested(&eff), OpenDecision::Opened);
+    assert_eq!(session.move_target_alias_text(0), Some(""));
+}
+
+#[test]
+fn viewport_focus_loss_commits_focused_move_target_alias_and_preserves_path_blur() {
+    let eff = effective_with_targets(sample_targets());
+    let mut session = SettingsSession::new();
+    session.open_requested(&eff);
+
+    // 别名框持有焦点且修改文本，视口失焦自动结算该别名。
+    *session.move_target_alias_text_mut(0).unwrap() = "画集".to_owned();
+    *session.move_target_alias_focus_mut(0).unwrap() = true;
+    session.begin_frame(&eff);
+    assert_eq!(session.end_frame(no_picks(), true), vec![]);
+    session.begin_frame(&eff);
+    assert_eq!(
+        session.end_frame(no_picks(), false),
+        vec![SessionAction::UpdateMoveTargetAlias {
+            index: 0,
+            alias: Some("画集".to_owned()),
+        }]
+    );
+
+    // 常用移动目录排序操作不破坏原有图库路径草稿的失焦延迟结算。
+    *session.move_target_alias_focus_mut(0).unwrap() = false;
+    let mut eff2 = eff.clone();
+    eff2.move_targets[0].alias = Some("画集".to_owned());
+    *session.path_text_mut() = r"E:\新图库".to_owned();
+    session.note_blur(Field::Path);
+    session.begin_frame(&eff2);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                move_target_up: Some(1),
+                ..Default::default()
+            },
+            true,
+        ),
+        vec![SessionAction::MoveTargetUp(1)]
+    );
+    eff2.move_targets.swap(0, 1);
+    session.begin_frame(&eff2);
+    assert_eq!(
+        session.end_frame(no_picks(), true),
+        vec![SessionAction::CommitFolder(r"E:\新图库".to_owned())]
     );
 }

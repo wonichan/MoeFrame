@@ -17,7 +17,7 @@
 use crate::{
     config::{Animation, PlaybackMode},
     gesture::{GestureMachine, GestureOutcome, GestureThresholds},
-    playlist::{Direction, Landing, Playlist, RandomSource, RescanPlan, SystemRandom},
+    playlist::{Direction, Landing, Playlist, RandomSource, RemovePlan, RescanPlan, SystemRandom},
 };
 use std::path::PathBuf;
 
@@ -113,6 +113,10 @@ pub enum Intent {
     LoadCompleted { shown: Option<PathBuf>, now_ms: u64 },
     /// 宿主渲染完一段转场的效果回送：核心此刻才提交这次显示（工单 14）。
     TransitionCompleted { now_ms: u64 },
+    /// 当前图已从磁盘移走（右键删除或移动成功）：从本次内存图库、洗牌袋与本轮进度剔除，
+    /// 保留随机模式其余本轮进度与历史记录，取消失效的在飞加载/切换动画并立即切到下一张；
+    /// 若传入路径不是当前正在显示的图，安全处理且不破坏现状。
+    ImageRemoved { path: PathBuf },
     /// 左键在内容区按下（工单 15）：位置为窗口内逻辑坐标，附按下时的相框宽度。
     PointerDown {
         pos: [f32; 2],
@@ -573,6 +577,8 @@ impl FrameCore {
             Intent::LoadCompleted { shown, now_ms } => {
                 let pending = self.pending.take().unwrap_or(Pending::Initial);
                 let recount = std::mem::take(&mut self.recount_on_settle);
+                // 若在飞期间某非当前候选图已被移走，该落位目标已失效：按未命中收尾，不清空当前图。
+                let shown = shown.filter(|path| self.playlist.contains(path));
                 let mut effects = match shown {
                     Some(path) => {
                         // 导航加载成功且已有当前图：先起转场，完成时才提交显示
@@ -688,6 +694,53 @@ impl FrameCore {
                 effects.extend(self.drain_queued_nav());
                 effects
             }
+            Intent::ImageRemoved { path } => match self.playlist.remove(&path) {
+                RemovePlan::NotFound => Vec::new(),
+                RemovePlan::EmptyLibrary => {
+                    self.deadline_ms = None;
+                    self.pending = None;
+                    self.transition = None;
+                    self.queued_nav = None;
+                    self.recount_on_settle = false;
+                    vec![Effect::ClearResumeState]
+                }
+                RemovePlan::NeedReplacement { candidates } => {
+                    // 当前图已移走：取消失效的在飞加载、切换动画与排队导航，立即加载替代图；
+                    // 未播完的切换动画不计入 last_animation。
+                    self.deadline_ms = None;
+                    self.transition = None;
+                    self.queued_nav = None;
+                    self.recount_on_settle = false;
+                    self.pending = Some(Pending::Initial);
+                    vec![Effect::Load { candidates }]
+                }
+                RemovePlan::CurrentSurvived => {
+                    // 防御边界：被移走的路径不是当前正在显示的图。
+                    // 保留当前显示与轮播计时不变；若在飞切换动画正指向已移走路径则取消该失效动画。
+                    if self
+                        .transition
+                        .as_ref()
+                        .is_some_and(|transition| transition.target == path)
+                    {
+                        self.transition = None;
+                        self.queued_nav = None;
+                    }
+                    let snapshot = self.playlist.resume_snapshot();
+                    let Some(current) = snapshot.current else {
+                        return Vec::new();
+                    };
+                    let mut effects = Vec::new();
+                    if let Some(target) = self.playlist.preload_target() {
+                        effects.push(Effect::Preload { path: target });
+                    }
+                    effects.push(Effect::SaveResumeState {
+                        current,
+                        seen: snapshot.seen,
+                        history: snapshot.history,
+                    });
+                    effects
+                }
+            },
             Intent::PrevRequested => self.navigate(Direction::Prev, false),
             Intent::NextRequested => self.navigate(Direction::Next, false),
             Intent::PlayPauseToggled { now_ms } => {
