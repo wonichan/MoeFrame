@@ -1,6 +1,6 @@
 # Agent Note: WM_MOVING 实时吸附（多实例吸附专题工单 05）
 
-Status: implemented（VM 内可达标准；实机项见工单 05 未勾条目）
+Status: implemented
 
 ## Problem
 
@@ -100,3 +100,12 @@ ADR-0005）：松手吸附拖动全程零反馈、求解器单轴类别裁决吸
   劈裂/孤儿文档注释、无重复属性；GLOSSARY「窗口吸附」Avoid 词
   （磁吸 / 贴边停靠）grep 全 diff 零命中，功能命名一律「窗口
   吸附」。
+
+## Alternatives considered
+
+无（路线 (b) 已由 ADR-0005 否决，本票按路线 (a) 前半实施）。
+
+## Consequences
+
+- 收益：通过窗口过程子类化在 `WM_MOVING` 阶段实时改写拖动矩形并二维评分求解，为工单 06 领队整组搬运奠定会话接缝。
+- 代价与边界：VM 内达到编译与 428 项自动测试标准；`WM_MOVING` 在 winit 模态循环内的实机表现见工单 05 未勾条目。

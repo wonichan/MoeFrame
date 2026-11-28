@@ -1,6 +1,6 @@
 # Agent Note: 领队驱动整组（多实例吸附专题工单 06）
 
-Status: implemented（VM 内可达标准；实机项见工单 06 未勾条目）
+Status: implemented
 
 ## Problem
 
@@ -81,3 +81,12 @@ WM_MOVING 实时吸附并留好接缝（DragSession.hits 与 EXITSIZEMOVE
 - 边界检查（safe_code_edits_and_commits）：最终 diff 专项复
   读无劈裂/孤儿文档注释；GLOSSARY Avoid 词 grep 全 diff
   零命中，功能命名一律「窗口吸附 / 吸附组」。
+
+## Alternatives considered
+
+无。
+
+## Consequences
+
+- 收益：以纯逻辑关系表与 `BeginDeferWindowPos` 原子搬运替换轮询跟随引擎，消除空闲轮询唤醒，确立静止零重绘基线。
+- 代价与边界：VM 内完成编译与 424 项自动测试；Windows 实机验证项见工单 06 未勾条目。

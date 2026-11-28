@@ -1,6 +1,14 @@
-# 2026-11-23 收编合并：main 的交叉淡化与几何工作并入切换动画专题
+# Agent Note: 收编合并 main 的交叉淡化与几何工作并入切换动画专题
 
-背景：main 上有本地 agent 直推的 `fcaea5e`（专题 `.scratch/switch-animation-and-geometry`：240ms 交叉淡化 + 切图几何平滑动画 + 设置两档 + 原生拖动回弹修复），与本专题 PR #4 正面冲突（11 个文件）。用户 2026-11-23 拍板选项一「以 PR #4 为准」收编。合并提交 `2b3c226`（merge origin/main）。
+Status: implemented
+
+## Problem
+
+main 上有本地 agent 直推的 `fcaea5e`（专题 `.scratch/switch-animation-and-geometry`：240ms 交叉淡化 + 切图几何平滑动画 + 设置两档 + 原生拖动回弹修复），与切换动画专题 PR #4 正面冲突（11 个文件），需要将两边成果收编为单一实现。
+
+## Decision
+
+用户 2026-11-23 拍板选项一「以 PR #4 为准」收编。合并提交 `2b3c226`（merge origin/main），交叉淡化作为 `Animation::Fade` 纳入切换动画专题 8 档体系，切图几何保持 spec §7 瞬时口径并保留原生拖动回弹修复。
 
 ## 逐项取舍
 
@@ -33,3 +41,12 @@
 - Linux 测试副本（`~/workspace/tmp/refresh-moeframe-test-merge05.sh`，与前票同法：副本启 wayland/x11、去 rfd/宿主 bin）：`cargo test --all-targets` 全绿，共 327 通过 / 0 失败（app_core 60、config 33、settings_session 28、window_geom 31、window_validation 13、transition_ambient 12 等）。
 - Windows 目标（真实仓库）：`cargo check --target x86_64-pc-windows-gnu --all-targets`、`cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`、`cargo fmt --check` 全过——宿主 bin 的单测（含新增 fade_alpha 测试）在此口径下编译验证，运行验证随实机清单。
 - `scripts/check.sh` 本体依赖 Windows 宿主（或本机完整工具链），在本 VM 无法原样运行，沿用前票口径以上两条替代；CI 与用户实机以 check.sh 为准。
+
+## Alternatives considered
+
+- **以对方（`switch-animation-and-geometry`）为主线收编**：对方只有两档淡化且几何带平滑插值，会覆盖 PR #4 的 6 种切换动画与 spec §7 瞬时几何口径，因此由用户拍板以 PR #4 为准收编。
+
+## Consequences
+
+- 收益：切换动画统一为 8 档并保留 `Fade` 真实行为与原生拖动回弹修复，消除双份并行实现冲突。
+- 代价：撤除对方的切图几何平滑插值动画，相关 spec/工单与 ADR-0003 保留收编注记说明差异。

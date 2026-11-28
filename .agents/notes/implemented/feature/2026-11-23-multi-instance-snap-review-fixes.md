@@ -1,6 +1,14 @@
-# 多实例吸附专题双轴审查修复（2026-11-24）
+# Agent Note: 多实例吸附专题双轴审查修复
 
-对集成分支 feature/multi-instance-snap @ ff150b3 相对 origin/main 的双轴 code review（Standards + Spec）发现的逐条处置。修复分支 impl/multi-instance-snap-review-fixes，提交：代码两笔（snap 拆分/求解器/锚边；config/级联/启动装配）+ 文档一笔。
+Status: implemented
+
+## Problem
+
+对集成分支 feature/multi-instance-snap @ ff150b3 相对 origin/main 的双轴 code review（Standards + Spec）发现多项跨模块契约与规范问题，需逐条处置并修复后再收口。
+
+## Decision
+
+建立修复分支 impl/multi-instance-snap-review-fixes，分两笔代码提交（snap 拆分/求解器/锚边；config/级联/启动装配）与一笔文档提交，逐条处理 Spec 轴 S1–S6 与 Standards 轴 H1–H3、J1–J4 发现。
 
 ## Spec 轴
 
@@ -27,3 +35,12 @@
 - Linux 测试副本（~/workspace/tmp/refresh-moeframe-test-snapfix.sh）：cargo test --all-targets = 430 passed / 0 failed（基线 424，净增 6：S6 回归、S3 解耦、S2 通道、级联选择规则、实时级联基点等新测试；随模块拆分迁移的既有测试不减）。
 - Windows 目标：cargo check --all-targets、cargo clippy --all-targets -- -D warnings、cargo fmt --all -- --check 三项通过。
 - 边界检查（safe_code_edits_and_commits）：最终 diff 专项复读无劈裂/孤儿文档注释、无重复属性；GLOSSARY Avoid 词（含本轮补检的「延时」）对代码与测试 diff grep 零命中（GLOSSARY 词条自身的 Avoid 列表除外）。
+
+## Alternatives considered
+
+- **J4 Data Clumps 强行合并几何/屏幕结构体**：已评估，因四者消费边界不同，强行合并会引入无效字段与假抽象，因此保留现有最小事实集。
+
+## Consequences
+
+- 收益：消除了配置写回覆盖、锚边耦合、级联基点漂移、跨组求解优先级及模块膨胀等阻塞项，使多实例吸附分支达到合入标准。
+- 代价：S1（Shift 拆组跨进程）与 S5（静止跟随节奏）以 spec 注记收口，未改写跨进程协议。
