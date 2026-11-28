@@ -4,7 +4,7 @@
 
 **Blocked by:** 02: 多相框同屏依次排列、跨进程原子重排与休眠唤醒
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -30,3 +30,4 @@
   - **实现摘要**：`src/edge_dock.rs` 扩展 `DockOrderMode::{DragReorder, AppendEnd}`、`plan_gesture_relayout` 与 `startup_order_mode`；`snap_subclass.rs` 在 `modal_drag_loop` 捕获 `source_monitor` 与 `ModalGestureOutcome`（`Esc` / `WM_CANCELMODE` 恢复原位并清结算）；`geometry.rs` 在审查修复中提前清 `native_gesture` 以在缩放释放帧单次完成宽高比锁定与保序重排；`app.rs` / `frame_ui.rs` / `config_sync.rs` / `moe-frame.rs` 打通隐藏/显示/退出补位、「退出全部相框」不额外扰动及新开跳过 `+24/+24` 级联直入队尾。
   - **文档与笔记**：更新 `README.md`、产出 `real-machine-check-edge-dock.md`、新增 `.agents/notes/implemented/feature/2026-11-29-edge-dock.md` 并互链 5 篇活跃笔记；全库 70 篇笔记通过三项 `verify-agent-note-*.ts` 校验，全部新增 diff 零命中 `GLOSSARY.md` 避用词。
   - **验证**：`powershell -File scripts/check.ps1` 全绿（571 passed / 0 failed / 0 ignored）。
+- 2026-11-29 用户在 Windows 真机完成全专题实机验收通过（`real-machine-check-edge-dock.md` 全 20 项已勾选），`Status` 置 `resolved`。

@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: 单相框贴边停靠（设置窗 9 态、全局持久化、切图锚定与吸附休眠）
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -27,3 +27,4 @@
 - 2026-11-29 代码、自动化验证与双轴代码审查收口完成（集成分支 `feature/edge-dock`：`df0a1b7` 落地工单 02、`389a520` 合并双轴审查修复），`Status` 置 `needs-info`（待用户在 Windows 真机按 `real-machine-check-edge-dock.md` 勾验后转 `resolved`）：
   - **实现摘要**：`src/edge_dock.rs` 新增 `DockFrameInput`、`DockOrderMode::{ByPosition, PreserveOrder}`、`DockPlacement` 与 `solve_multi_frame`（`solve_single_frame` 共用同一核心），实现按屏分组、单边自由轴回推优先再折列/折行、四角落竖排优先、0 像素折排与极端防离屏钳制；`snap_enum.rs` 与 `snap_subclass.rs` 写入 `MoeFrame.InstanceNumber`、枚举同屏物理矩形并经 `BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos` 单帧原子摆位，同时注册 `MoeFrame.EdgeDockSyncWakeup`（`RegisterWindowMessageW`）按需唤醒全部伙伴跑 `poll_global_sync`；审查阶段修复了跨 DPI 首帧 `GetClientRect` 边框差计算与启动首轮同步竞态，并保持 `next_frame_delay` 零轮询基线与被动移位防回声吸收。
   - **验证**：`powershell -File scripts/check.ps1` 全绿（571 passed / 0 failed / 0 ignored，含 `tests/edge_dock.rs` 13、`tests/window_geom.rs` 48、`MoeFrame` 31）。跨进程 `DeferWindowPos`、混合 DPI 双屏与休眠唤醒手感归 `real-machine-check-edge-dock.md` 实机验收。
+- 2026-11-29 用户在 Windows 真机完成实机验收通过（`real-machine-check-edge-dock.md` 工单 02 对应条目已勾选），`Status` 置 `resolved`。

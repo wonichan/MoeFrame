@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -28,3 +28,4 @@
 - 2026-11-29 代码、自动化验证与双轴代码审查收口完成（集成分支 `feature/edge-dock`：`d461f2f` 落地工单 01、`389a520` 合并双轴审查修复），`Status` 置 `needs-info`（待用户在 Windows 真机按 `real-machine-check-edge-dock.md` 勾验后转 `resolved`）：
   - **实现摘要**：共享库新增 `src/edge_dock.rs`（`HorizontalDock`、`VerticalDock`、`EdgeDock`、`EdgeDockButton`、`toggle`、`as_str`/`from_config_str`、`effective_window_snap`、`snap_detach_menu_visible`、`solve_single_frame`）；`src/config.rs` / `src/config_sync.rs` / `src/global_sync.rs` 扩展 `[general].edge_dock`（默认 `"off"`、字段修复、单点写回与只读热同步）；`src/settings_session.rs` 与 `src/bin/moe-frame/settings_ui.rs` 新增「贴边停靠」两行 5 按钮及「窗口吸附」旁休眠提示，严守 ADR-0003；`src/window_geom.rs` 跳过停靠期间 6px 回推、吸附锚边、首次放置与 `restore_default` 右下角定位；`src/bin/moe-frame/{app,frame_ui,geometry}.rs` 接入单窗贴边、隐藏脱离菜单与子类化休眠镜像（审查阶段已修复隐藏态 `restore_default` 双次重排并收拢为 `EdgeDockRuntime`）。
   - **验证**：`powershell -File scripts/check.ps1`（调用 `scripts/check.sh`）全绿，`cargo fmt --all -- --check` 0 diff、`cargo clippy --all-targets -- -D warnings` 0 warnings、`cargo test --all-targets` 571 passed / 0 failed / 0 ignored（含 `edge_dock` 13、`config` 50、`config_sync` 19、`global_sync` 6、`settings_session` 38、`window_geom` 48、`MoeFrame` 31）。
+- 2026-11-29 用户在 Windows 真机完成实机验收通过（`real-machine-check-edge-dock.md` 工单 01 对应条目已勾选），`Status` 置 `resolved`。
