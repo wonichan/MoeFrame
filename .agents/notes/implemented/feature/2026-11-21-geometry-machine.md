@@ -34,3 +34,4 @@ Status: implemented
 - 落盘时机后来补了帧尾唤醒（同失焦模糊那类"等停稳却没人唤醒"的坑）：
   [位置尺寸不恢复——几何落盘不再等下一次轮播](../bug-fix/2026-11-22-geometry-save-latency.md)。
 - 后续动画与中心稳定见 [切图交叉淡化与窗口几何动画](2026-11-22-switch-animation-and-geometry.md)：状态机新增动画插值、名义中心锚定与工作区 6px 钳制；观察—命令—落盘接缝不变。
+- 后续扩展关系：贴边停靠开启期间通过 `GeomObservation.edge_dock_active` 移交位置控制权并跳过 6px 回推与吸附锚边，被 `DeferWindowPos` 搬走后只被动吸收位置并防抖落盘，详见 [贴边停靠](2026-11-29-edge-dock.md)。

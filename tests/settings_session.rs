@@ -5,6 +5,7 @@
 
 use moe_frame::{
     config::{Animation, AppearanceMode, BuiltinFrame, FramePreset, MoveTarget, PlaybackMode},
+    edge_dock::{EdgeDock, EdgeDockButton},
     settings_session::{
         EffectiveValues, Field, OpenDecision, Picks, SessionAction, SettingsSession,
     },
@@ -19,6 +20,7 @@ fn effective() -> EffectiveValues {
         appearance: AppearanceMode::Builtin,
         frame: BuiltinFrame::default(),
         window_snap: true,
+        edge_dock: EdgeDock::OFF,
         move_targets: Vec::new(),
     }
 }
@@ -823,5 +825,126 @@ fn viewport_focus_loss_commits_focused_move_target_alias_and_preserves_path_blur
     assert_eq!(
         session.end_frame(no_picks(), true),
         vec![SessionAction::CommitFolder(r"E:\新图库".to_owned())]
+    );
+}
+
+// ---------- 贴边停靠（贴边停靠专题工单 01） ----------
+
+#[test]
+fn edge_dock_buttons_apply_mutually_exclusive_corner_toggle_and_same_value_guard() {
+    let mut session = opened();
+
+    // 已关闭时再点「关闭」：同值守卫，不产出动作。
+    assert_eq!(
+        frame(
+            &mut session,
+            Picks {
+                edge_dock_button: Some(EdgeDockButton::Off),
+                ..Default::default()
+            }
+        ),
+        vec![]
+    );
+
+    // 点「相框靠左」→ 靠左；再点「相框靠右」互斥覆盖 → 靠右；
+    // 点「相框靠上」组合 → 右上角；再点「相框靠上」取消纵轴 → 靠右；
+    // 再点「相框靠右」取消横轴 → 回到关闭。
+    for (button, expected) in [
+        (EdgeDockButton::Left, EdgeDock::LEFT),
+        (EdgeDockButton::Right, EdgeDock::RIGHT),
+        (EdgeDockButton::Top, EdgeDock::TOP_RIGHT),
+        (EdgeDockButton::Top, EdgeDock::RIGHT),
+        (EdgeDockButton::Right, EdgeDock::OFF),
+        (EdgeDockButton::Bottom, EdgeDock::BOTTOM),
+        (EdgeDockButton::Left, EdgeDock::BOTTOM_LEFT),
+        (EdgeDockButton::Off, EdgeDock::OFF),
+    ] {
+        let actions = session.end_frame(
+            Picks {
+                edge_dock_button: Some(button),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            actions,
+            vec![SessionAction::ApplyEdgeDock(expected)],
+            "{button:?}"
+        );
+        let synced = EffectiveValues {
+            edge_dock: expected,
+            ..effective()
+        };
+        session.begin_frame(&synced);
+    }
+}
+
+#[test]
+fn edge_dock_external_hot_sync_updates_baseline_for_next_toggle() {
+    let mut session = opened();
+    let synced = EffectiveValues {
+        edge_dock: EdgeDock::TOP_RIGHT,
+        ..effective()
+    };
+    session.begin_frame(&synced);
+
+    // 外部热同步到右上角后，点击「相框靠上」应取消纵轴并退回靠右。
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                edge_dock_button: Some(EdgeDockButton::Top),
+                ..Default::default()
+            },
+            true
+        ),
+        vec![SessionAction::ApplyEdgeDock(EdgeDock::RIGHT)]
+    );
+}
+
+#[test]
+fn edge_dock_pick_orders_before_window_snap_and_preserves_draft_blur_and_veto() {
+    let mut session = opened();
+    let actions = frame(
+        &mut session,
+        Picks {
+            autostart: Some(true),
+            edge_dock_button: Some(EdgeDockButton::Right),
+            window_snap: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        actions,
+        vec![
+            SessionAction::ApplyAutostart(true),
+            SessionAction::ApplyEdgeDock(EdgeDock::RIGHT),
+            SessionAction::ApplyWindowSnap(false),
+        ]
+    );
+
+    // 不破坏图库路径失焦延迟提交与否决顺序。
+    let mut eff2 = EffectiveValues {
+        edge_dock: EdgeDock::RIGHT,
+        window_snap: false,
+        ..effective()
+    };
+    *session.path_text_mut() = r"E:\照片".to_owned();
+    session.note_blur(Field::Path);
+    session.begin_frame(&eff2);
+    assert_eq!(
+        session.end_frame(
+            Picks {
+                edge_dock_button: Some(EdgeDockButton::Top),
+                ..Default::default()
+            },
+            true
+        ),
+        vec![SessionAction::ApplyEdgeDock(EdgeDock::TOP_RIGHT)]
+    );
+    eff2.edge_dock = EdgeDock::TOP_RIGHT;
+    session.begin_frame(&eff2);
+    assert_eq!(
+        session.end_frame(no_picks(), true),
+        vec![SessionAction::CommitFolder(r"E:\照片".to_owned())]
     );
 }

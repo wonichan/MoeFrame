@@ -58,6 +58,7 @@ impl eframe::App for FrameApp {
         // 路径（与托盘「退出」同一意图：几何冲刷、清在运行标记、
         // 摘托盘）。普通关闭没有属性，仍走关闭即隐藏，不受影响。
         if super::snap_enum::take_exit_all_request(self.hwnd) {
+            self.dock.suppress_exit_relayout = true;
             tray_intents.push(Intent::ExitRequested);
         }
         while let Ok(event) = self.tray_event_rx.try_recv() {
@@ -110,7 +111,8 @@ impl eframe::App for FrameApp {
         }
         if tray_exit_all {
             // 退出全部（工单 04）：先给全部伙伴发退出请求，各实例走
-            // 自身退出路径；本实例最后退出（同一意图收尾）。
+            // 自身退出路径；本实例最后退出（同一意图收尾），全部跳过补位重排。
+            self.dock.suppress_exit_relayout = true;
             super::snap_enum::exit_all_partners(self.hwnd, ctx.pixels_per_point());
             let effects = self.core.handle(Intent::ExitRequested);
             self.dispatch(&ctx, effects);
@@ -312,7 +314,11 @@ impl eframe::App for FrameApp {
                 // 条件为「本窗有基座属性，或有直接从属指向本
                 // 窗」（守菜单瘦身口径）；点击双向清属性（清本
                 // 窗基座 + 清直接从属指向本窗的基座），位置不变。
-                if self.snap_detach_available && ui.button("脱离吸附组").clicked() {
+                if moe_frame::edge_dock::snap_detach_menu_visible(
+                    self.snap_detach_available,
+                    self.dock.mode,
+                ) && ui.button("脱离吸附组").clicked()
+                {
                     menu_detach = true;
                     ui.close();
                 }
@@ -708,6 +714,21 @@ mod tests {
         assert_eq!(
             next_frame_delay(true, false, 0, None, None, None, Some(60_000), 1_000),
             Some(Duration::from_millis(59_000))
+        );
+    }
+
+    #[test]
+    fn edge_dock_adds_zero_polling_wake_and_preserves_idle_zero_redraw() {
+        // ADR-0006：贴边停靠走触发方原子重排 + 轻量唤醒消息，不向 next_frame_delay
+        // 新增任何轮询间隔；暂停、可见且无到期任务时仍严格返回 None。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, None, None, None, 2_000),
+            None
+        );
+        // 仅当存在真实几何停稳截止时按截止唤醒，结束后重回 None。
+        assert_eq!(
+            next_frame_delay(true, false, 0, None, Some(2_600), None, None, 2_000),
+            Some(Duration::from_millis(600))
         );
     }
 }

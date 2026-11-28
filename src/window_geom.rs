@@ -97,6 +97,10 @@ pub struct GeomObservation {
     /// 享边不动、向空闲方向长/缩），随后工单 06 钳制照旧叠加。
     /// 空 = 无贴合，变尺寸保持既有「位置不动」口径。
     pub snap_anchor: Vec<AnchorEdge>,
+    /// 贴边停靠是否开启（贴边停靠专题工单 01）：开启期间跳过
+    /// 启动离屏回推、首次右下放置、吸附锚边定位与 6 像素工作区
+    /// 溢出回推，仅推导尺寸并被动吸收停靠重排后的外框位置。
+    pub edge_dock_active: bool,
 }
 
 /// 状态机返回的抽象命令：宿主翻译成 ViewportCommand 执行，保存类
@@ -204,11 +208,13 @@ impl GeometryMachine {
                 (obs.outer_pos, obs.outer_size, obs.monitor)
             {
                 self.startup_clamp_done = true;
-                if let Some(clamped) = offscreen_position(pos, size, monitor) {
-                    self.nominal_center =
-                        Some([clamped[0] + size[0] * 0.5, clamped[1] + size[1] * 0.5]);
-                    commands.push(GeomCommand::SetOuterPosition(clamped));
-                    startup_position_issued = true;
+                if !obs.edge_dock_active {
+                    if let Some(clamped) = offscreen_position(pos, size, monitor) {
+                        self.nominal_center =
+                            Some([clamped[0] + size[0] * 0.5, clamped[1] + size[1] * 0.5]);
+                        commands.push(GeomCommand::SetOuterPosition(clamped));
+                        startup_position_issued = true;
+                    }
                 }
             }
         }
@@ -264,7 +270,7 @@ impl GeometryMachine {
                     if size_differs(cur, target_size) {
                         commands.push(GeomCommand::SetInnerSize(target_size));
                     }
-                    if !startup_position_issued {
+                    if !startup_position_issued && !obs.edge_dock_active {
                         if let (Some(pos), Some(outer)) = (cur_pos, obs.outer_size) {
                             // 钳制按外框矩形算：目标外尺寸 = 目标内
                             // 尺寸 + 当前窗口边框差（外 − 内）。
@@ -339,9 +345,12 @@ impl GeometryMachine {
             self.saved_geom = geom;
             commands.push(GeomCommand::SaveGeometry(geom));
         }
-        // 首次放置：无存档位置时，第一帧取到显示器就放右下角内缩。
+        // 首次放置：无存档位置时，第一帧取到显示器就放右下角内缩；
+        // 贴边停靠开启期间跳过右下角内缩并直接标记已放置，由宿主接管。
         if !self.placed {
-            if let Some(monitor) = obs.monitor {
+            if obs.edge_dock_active {
+                self.placed = true;
+            } else if let Some(monitor) = obs.monitor {
                 let pos = bottom_right_position(effective_inner, monitor);
                 self.nominal_center = Some([
                     pos[0] + effective_inner[0] * 0.5,
@@ -355,14 +364,15 @@ impl GeometryMachine {
     }
 
     /// 恢复默认位置与大小：外框高度回到 320 逻辑像素，并按当前图像
-    /// 比例与四边内距推导外框宽度；位置放在当前屏右下角内缩处，
-    /// 隐藏时多一条 ShowFrame。显示器取不到时不发位置命令，保存
-    /// 记录沿用旧 x/y。
+    /// 比例与四边内距推导外框宽度；位置放在当前屏右下角内缩处（贴边
+    /// 停靠开启时跳过右下角内缩，交由宿主按停靠规则重排），隐藏时多
+    /// 一条 ShowFrame。显示器取不到时不发位置命令，保存记录沿用旧 x/y。
     pub fn restore_default(
         &mut self,
         monitor: Option<[f32; 2]>,
         frame_visible: bool,
         insets: Insets,
+        edge_dock_active: bool,
     ) -> Vec<GeomCommand> {
         self.nominal_height = DEFAULT_FRAME_SIZE[1];
         let size = self
@@ -372,11 +382,13 @@ impl GeometryMachine {
         self.last_inner = size;
         self.aspect_applied = true;
         let mut commands = vec![GeomCommand::SetInnerSize(size)];
-        let pos = monitor.map(|m| bottom_right_position(size, m));
+        let pos = if edge_dock_active {
+            None
+        } else {
+            monitor.map(|m| bottom_right_position(size, m))
+        };
         if let Some(pos) = pos {
             commands.push(GeomCommand::SetOuterPosition(pos));
-        }
-        if let Some(pos) = pos {
             self.nominal_center = Some([pos[0] + size[0] * 0.5, pos[1] + size[1] * 0.5]);
         }
         if !frame_visible {

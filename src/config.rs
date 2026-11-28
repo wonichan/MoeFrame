@@ -14,7 +14,7 @@
 //! 后写者不得回滚先写者的字段）。老配置没有实例段时迁移一次：
 //! 1 号继承顶层 `image_folder` 与 `[window]`，原字段随之移除。
 
-use crate::{playlist::HISTORY_LIMIT, window_geom::Insets};
+use crate::{edge_dock::EdgeDock, playlist::HISTORY_LIMIT, window_geom::Insets};
 use std::{fs, io, path::Path};
 use toml_edit::{value, DocumentMut, Item, Table};
 
@@ -83,6 +83,7 @@ mat_width = 18.0
 [general]
 autostart = false
 window_snap = true
+edge_dock = \"off\"
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +276,9 @@ pub struct GeneralConfig {
     /// 松手不做任何吸附计算与落位（跨实例实时同步归工单 04，本
     /// 字段只按本进程启动/重读到的值生效）。
     pub window_snap: bool,
+    /// 贴边停靠全局模式（贴边停靠专题工单 01）：默认关闭；全实例
+    /// 共享并经全局同步只读热同步。
+    pub edge_dock: EdgeDock,
     /// 上次成功显示的图片（工单 13 跨启动恢复）。
     pub current_image: Option<String>,
     /// 本轮进度：本轮成功显示过的路径（工单 13，与历史分开保存，ADR-0002）。
@@ -393,6 +397,7 @@ impl Default for Config {
             general: GeneralConfig {
                 autostart: false,
                 window_snap: true,
+                edge_dock: EdgeDock::OFF,
                 current_image: None,
                 round_seen: Vec::new(),
                 history: Vec::new(),
@@ -535,6 +540,15 @@ impl ConfigStore {
         self.update(|document, config| {
             document["general"]["window_snap"] = value(enabled);
             config.general.window_snap = enabled;
+        })
+    }
+
+    /// 保存贴边停靠全局模式（贴边停靠专题工单 01）：只改
+    /// general.edge_dock 一个键，走既有写入纪律。
+    pub fn set_edge_dock(&mut self, dock: EdgeDock) -> io::Result<()> {
+        self.update(|document, config| {
+            document["general"]["edge_dock"] = value(dock.as_str());
+            config.general.edge_dock = dock;
         })
     }
 
@@ -856,6 +870,18 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
     let general_table = ensure_table(root, "general", repaired);
     let autostart = repair_bool(general_table, "autostart", false, repaired);
     let window_snap = repair_bool(general_table, "window_snap", true, repaired);
+    let edge_dock = match general_table
+        .get("edge_dock")
+        .and_then(Item::as_str)
+        .and_then(EdgeDock::from_config_str)
+    {
+        Some(dock) => dock,
+        None => {
+            general_table["edge_dock"] = value(EdgeDock::OFF.as_str());
+            *repaired = true;
+            EdgeDock::OFF
+        }
+    };
     let current_image = match general_table.get("current_image") {
         Some(item) => match item.as_str() {
             Some(text) => Some(text.to_owned()),
@@ -902,6 +928,7 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
         general: GeneralConfig {
             autostart,
             window_snap,
+            edge_dock,
             current_image,
             round_seen,
             history,

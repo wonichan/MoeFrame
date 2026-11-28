@@ -351,8 +351,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let instance_number = _instance_claim.number();
     startup_marker("instance-claimed", &format!("instance={instance_number}"));
-    // 级联基点：趁本窗尚未创建，先枚举活伙伴的当前位置（S4）。
-    let live_cascade_base = instance_launch::live_cascade_base(&directory);
+    let is_recovered = instance_launch::is_recovered_launch();
+    // 级联基点与活伙伴存在性：趁本窗尚未创建，单遍枚举活伙伴（S4）。
+    let (live_cascade_base, has_live_partners) =
+        instance_launch::startup_partner_summary(&directory);
     // 启动装配（工单 04 深挖）：配置加载/修复、自启对账与全部初值
     // 翻译归 config_sync，run() 只分发启动包。
     let (mut sync, package) = ConfigSync::startup_for_instance_with_cascade(
@@ -381,6 +383,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     let autostart_sync = package.autostart;
     let window = host_init.window.clone();
     let saved_position = host_init.saved_position.map(|p| egui::pos2(p[0], p[1]));
+    let edge_dock_append_on_startup = host_init.edge_dock.is_active()
+        && moe_frame::edge_dock::startup_order_mode(
+            is_recovered,
+            has_live_partners,
+            instance_number,
+        ) == moe_frame::edge_dock::StartupDockOrder::AppendEnd;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MoeFrame")
@@ -432,7 +440,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .unwrap_or(0);
             // 工单 05：只给相框窗口挂 WM_MOVING 子类化（拖动中实时
             // 吸附）；设置窗是另一个 HWND，不在此处、不挂。
-            snap_subclass::install(hwnd, host_init.window_snap);
+            snap_subclass::install(
+                hwnd,
+                moe_frame::edge_dock::effective_window_snap(
+                    host_init.window_snap,
+                    host_init.edge_dock,
+                ),
+                instance_number,
+                cc.egui_ctx.clone(),
+            );
             // 窗口投影工单 02：剥掉 winit 恒置的边框样式，根除
             // DWM 按带框窗口画的整圈框架影（只给本窗、只此一
             // 次；子类化已挂好，其自研模态环接管剥样式后失效
@@ -496,6 +512,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 autostart_store: RegAutostartStore,
                 appearance: host_init.appearance,
                 window_snap: host_init.window_snap,
+                dock: EdgeDockRuntime::new(host_init.edge_dock, edge_dock_append_on_startup),
                 move_targets: host_init.move_targets.clone(),
                 toast: None,
                 snap_detach_available: false,

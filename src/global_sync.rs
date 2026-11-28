@@ -9,7 +9,10 @@
 //! 单实例静止时靠 incidental 帧），不新增定时器、不把静止零重绘顶
 //! 成常开。stat 本身只是一次元数据查询，成本可忽略。
 
-use crate::config::{Animation, AppearanceMode, BuiltinFrame, Config, MoveTarget, PlaybackMode};
+use crate::{
+    config::{Animation, AppearanceMode, BuiltinFrame, Config, MoveTarget, PlaybackMode},
+    edge_dock::EdgeDock,
+};
 use std::time::SystemTime;
 
 /// 全局段的一份快照：跨实例同步的比较与应用都以它为单位。含
@@ -33,6 +36,8 @@ pub struct GlobalSettings {
     pub frame_art: Option<String>,
     pub autostart: bool,
     pub window_snap: bool,
+    /// 贴边停靠全局模式（贴边停靠专题工单 01）：全实例共享并只读热同步。
+    pub edge_dock: EdgeDock,
     /// 常用移动目录列表（图片整理专题工单 02）：全实例共享并只读热同步。
     pub move_targets: Vec<MoveTarget>,
 }
@@ -52,6 +57,7 @@ impl GlobalSettings {
             frame_art: config.display.frame_art.clone(),
             autostart: config.general.autostart,
             window_snap: config.general.window_snap,
+            edge_dock: config.general.edge_dock,
             move_targets: config.move_targets.clone(),
         }
     }
