@@ -32,7 +32,7 @@ fn missing_file_yields_defaults_and_writes_back_a_legal_config() {
     assert_eq!(config.playback.animation, Animation::Curl);
     assert!(!config.display.show_filename);
     assert!(!config.general.autostart);
-    assert_eq!(config.general.current_image, None);
+    assert_eq!(config.resume.current_image, None);
 
     store.set_image_folder(Some("D:\\Pictures\\Anime")).unwrap();
     let text = fs::read_to_string(&path).unwrap();
@@ -101,7 +101,7 @@ current_image = "E:\\图 库\\a.png"
     assert!(config.display.show_filename);
     assert!(config.general.autostart);
     assert_eq!(
-        config.general.current_image.as_deref(),
+        config.resume.current_image.as_deref(),
         Some("E:\\图 库\\a.png")
     );
     // Illegal fields fall back per the contract.
@@ -338,11 +338,11 @@ fn resume_state_round_trips_across_two_loads() {
     // 第二次启动：三份状态原样读回，其他偏好不受影响。
     let store = ConfigStore::load(&path);
     assert_eq!(
-        store.config().general.current_image.as_deref(),
+        store.config().resume.current_image.as_deref(),
         Some("D:\\图库\\b.png")
     );
-    assert_eq!(store.config().general.round_seen, seen);
-    assert_eq!(store.config().general.history, history);
+    assert_eq!(store.config().resume.round_seen, seen);
+    assert_eq!(store.config().resume.history, history);
     assert_eq!(store.config().playback.interval_secs, 30);
 }
 
@@ -352,13 +352,13 @@ fn a_corrupt_resume_field_is_dropped_without_touching_the_others() {
     let text = "[general]\ncurrent_image = \"D:\\\\图库\\\\b.png\"\nround_seen = \"不是数组\"\nhistory = [\"D:\\\\图库\\\\a.png\", 42]\n";
     fs::write(&path, text).unwrap();
     let store = ConfigStore::load(&path);
-    // round_seen 不是数组、history 混入非字符串：各自丢弃；current_image 合法保留。
+    // round_seen 不是数组、history 混入非字符串：各自丢弃；current_image 合法保留并迁移到 1 号实例段。
     assert_eq!(
-        store.config().general.current_image.as_deref(),
+        store.config().resume.current_image.as_deref(),
         Some("D:\\图库\\b.png")
     );
-    assert!(store.config().general.round_seen.is_empty());
-    assert!(store.config().general.history.is_empty());
+    assert!(store.config().resume.round_seen.is_empty());
+    assert!(store.config().resume.history.is_empty());
     let rewritten = fs::read_to_string(&path).unwrap();
     assert!(!rewritten.contains("round_seen"), "{rewritten}");
     assert!(!rewritten.contains("42"), "{rewritten}");
@@ -375,7 +375,7 @@ fn an_overlong_saved_history_is_trimmed_to_the_newest_512() {
         .join(", ");
     fs::write(&path, format!("[general]\nhistory = [{array}]\n")).unwrap();
     let store = ConfigStore::load(&path);
-    let history = &store.config().general.history;
+    let history = &store.config().resume.history;
     assert_eq!(history.len(), 512);
     assert_eq!(history.first().unwrap(), "D:\\图库\\88.png");
     assert_eq!(history.last().unwrap(), "D:\\图库\\599.png");
@@ -1242,4 +1242,200 @@ fn set_edge_dock_preserves_other_instances_and_global_keys() {
         ),
         (Some(500), Some(300), 640, 400)
     );
+}
+
+#[test]
+fn two_instances_keep_independent_resume_states_without_overwriting_each_other() {
+    let path = temp_config("per-instance-resume");
+    let mut a = ConfigStore::load_for_instance(&path, 1);
+    let mut b = ConfigStore::load_for_instance(&path, 2);
+    a.set_image_folder(Some(r"E:\picture\FolderA")).unwrap();
+    b.set_image_folder(Some(r"E:\picture\FolderB")).unwrap();
+
+    let a_seen = vec![
+        r"E:\picture\FolderA\a1.jpg".to_owned(),
+        r"E:\picture\FolderA\a2.jpg".to_owned(),
+    ];
+    let b_seen = vec![
+        r"E:\picture\FolderB\b1.jpg".to_owned(),
+        r"E:\picture\FolderB\b2.jpg".to_owned(),
+        r"E:\picture\FolderB\b3.jpg".to_owned(),
+    ];
+    a.save_resume_state(Some(r"E:\picture\FolderA\a2.jpg"), &a_seen, &a_seen)
+        .unwrap();
+    b.save_resume_state(Some(r"E:\picture\FolderB\b3.jpg"), &b_seen, &b_seen)
+        .unwrap();
+
+    let fresh_a = ConfigStore::load_for_instance(&path, 1);
+    let fresh_b = ConfigStore::load_for_instance(&path, 2);
+    assert_eq!(
+        fresh_a.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderA\a2.jpg")
+    );
+    assert_eq!(fresh_a.config().resume.round_seen, a_seen);
+    assert_eq!(fresh_a.config().resume.history, a_seen);
+
+    assert_eq!(
+        fresh_b.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderB\b3.jpg")
+    );
+    assert_eq!(fresh_b.config().resume.round_seen, b_seen);
+    assert_eq!(fresh_b.config().resume.history, b_seen);
+
+    // 全局 [general] 段不再出现续播键，且清除实例 1 续播不影响实例 2。
+    let doc = fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    let general = doc["general"].as_table().unwrap();
+    assert!(general.get("current_image").is_none());
+    assert!(general.get("round_seen").is_none());
+    assert!(general.get("history").is_none());
+
+    a.save_resume_state(None, &[], &[]).unwrap();
+    let fresh_a = ConfigStore::load_for_instance(&path, 1);
+    let fresh_b = ConfigStore::load_for_instance(&path, 2);
+    assert!(fresh_a.config().resume.is_empty());
+    assert_eq!(
+        fresh_b.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderB\b3.jpg")
+    );
+}
+
+#[test]
+fn legacy_general_resume_migrates_to_matching_instance_and_clears_general() {
+    let path = temp_config("legacy-general-resume-migrate");
+    fs::write(
+        &path,
+        r#"
+[playback]
+mode = "sequential"
+interval_secs = 1800
+
+[general]
+autostart = true
+current_image = 'E:\picture\FolderB\b3.jpg'
+round_seen = ['E:\picture\FolderB\b1.jpg', 'E:\picture\FolderB\b3.jpg']
+history = ['E:\picture\FolderB\b1.jpg', 'E:\picture\FolderB\b3.jpg']
+
+[[instances]]
+number = 1
+image_folder = 'E:\picture\FolderA'
+running = true
+
+[instances.window]
+width = 480
+height = 320
+
+[[instances]]
+number = 2
+image_folder = 'E:\picture\FolderB'
+running = true
+
+[instances.window]
+width = 480
+height = 320
+"#,
+    )
+    .unwrap();
+
+    // 1 号先启动也会把旧 [general] 续播按所属图库迁进 2 号实例段并清理 [general]。
+    let inst1 = ConfigStore::load_for_instance(&path, 1);
+    assert!(inst1.config().resume.is_empty());
+
+    let inst2 = ConfigStore::load_for_instance(&path, 2);
+    assert_eq!(
+        inst2.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderB\b3.jpg")
+    );
+    assert_eq!(
+        inst2.config().resume.round_seen,
+        vec![
+            r"E:\picture\FolderB\b1.jpg".to_owned(),
+            r"E:\picture\FolderB\b3.jpg".to_owned()
+        ]
+    );
+
+    let doc = fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    let general = doc["general"].as_table().unwrap();
+    assert!(general.get("current_image").is_none());
+    assert!(general.get("round_seen").is_none());
+    assert!(general.get("history").is_none());
+}
+
+#[test]
+fn concurrent_multi_instance_updates_preserve_both_instances_without_lost_writes() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let path = temp_config("concurrent-multi-instance");
+    {
+        let mut s1 = ConfigStore::load_for_instance(&path, 1);
+        s1.set_image_folder(Some(r"E:\picture\FolderA")).unwrap();
+        let mut s2 = ConfigStore::load_for_instance(&path, 2);
+        s2.set_image_folder(Some(r"E:\picture\FolderB")).unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let p1 = path.clone();
+    let b1 = Arc::clone(&barrier);
+    let t1 = thread::spawn(move || {
+        let mut store = ConfigStore::load_for_instance(&p1, 1);
+        b1.wait();
+        let mut seen = Vec::new();
+        for i in 1..=30 {
+            let img = format!(r"E:\picture\FolderA\a_{i}.jpg");
+            seen.push(img.clone());
+            store.save_resume_state(Some(&img), &seen, &seen).unwrap();
+            store
+                .set_window_geometry(Some(i), Some(i), 480, 320)
+                .unwrap();
+        }
+    });
+
+    let p2 = path.clone();
+    let b2 = Arc::clone(&barrier);
+    let t2 = thread::spawn(move || {
+        let mut store = ConfigStore::load_for_instance(&p2, 2);
+        b2.wait();
+        let mut seen = Vec::new();
+        for i in 1..=30 {
+            let img = format!(r"E:\picture\FolderB\b_{i}.jpg");
+            seen.push(img.clone());
+            store.save_resume_state(Some(&img), &seen, &seen).unwrap();
+            store
+                .set_window_geometry(Some(100 + i), Some(100 + i), 640, 480)
+                .unwrap();
+        }
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let s1 = ConfigStore::load_for_instance(&path, 1);
+    let s2 = ConfigStore::load_for_instance(&path, 2);
+    assert_eq!(
+        s1.config().image_folder.as_deref(),
+        Some(r"E:\picture\FolderA")
+    );
+    assert_eq!(
+        s2.config().image_folder.as_deref(),
+        Some(r"E:\picture\FolderB")
+    );
+    assert_eq!(
+        s1.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderA\a_30.jpg")
+    );
+    assert_eq!(s1.config().resume.round_seen.len(), 30);
+    assert_eq!(s1.config().window.x, Some(30));
+
+    assert_eq!(
+        s2.config().resume.current_image.as_deref(),
+        Some(r"E:\picture\FolderB\b_30.jpg")
+    );
+    assert_eq!(s2.config().resume.round_seen.len(), 30);
+    assert_eq!(s2.config().window.x, Some(130));
 }

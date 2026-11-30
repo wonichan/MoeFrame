@@ -51,17 +51,14 @@ fn apply(store: &mut ConfigStore, effects: &[Effect]) {
 
 /// 像宿主启动时一样，从落盘配置组装跨启动恢复数据。
 fn resume_from(store: &ConfigStore) -> Option<ResumeData> {
-    let general = &store.config().general;
-    if general.current_image.is_none()
-        && general.round_seen.is_empty()
-        && general.history.is_empty()
-    {
+    let resume = &store.config().resume;
+    if resume.is_empty() {
         return None;
     }
     Some(ResumeData {
-        current: general.current_image.as_ref().map(PathBuf::from),
-        seen: general.round_seen.iter().map(PathBuf::from).collect(),
-        history: general.history.iter().map(PathBuf::from).collect(),
+        current: resume.current_image.as_ref().map(PathBuf::from),
+        seen: resume.round_seen.iter().map(PathBuf::from).collect(),
+        history: resume.history.iter().map(PathBuf::from).collect(),
     })
 }
 
@@ -119,7 +116,7 @@ fn rescan_merges_disk_changes_and_the_merged_state_survives_a_restart() {
     apply(&mut store, &effects);
     // 当前图 b 不被打断；落盘状态是合并后的（进度与历史不含已删路径的新增项）。
     assert_eq!(core.view(), View::Showing(img("b.jpg")));
-    let saved = store.config().general.clone();
+    let saved = store.config().resume.clone();
     assert_eq!(saved.current_image.as_deref(), img("b.jpg").to_str());
     assert_eq!(saved.round_seen, strings(&[img("a.jpg"), img("b.jpg")]));
     assert_eq!(saved.history, strings(&[img("a.jpg"), img("b.jpg")]));

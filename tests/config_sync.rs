@@ -217,15 +217,15 @@ fn mirror_writes_land_in_the_config_file() {
     assert!(config.general.autostart);
     assert_eq!(config.display.appearance, AppearanceMode::Minimal);
     assert_eq!(
-        config.general.current_image.as_deref(),
+        config.resume.current_image.as_deref(),
         Some(r"E:\新图库\x.png")
     );
     // 清除续播状态同样经它。
     sync.clear_resume_state();
     let config = ConfigStore::load(&config_path).config().clone();
-    assert_eq!(config.general.current_image, None);
-    assert!(config.general.round_seen.is_empty());
-    assert!(config.general.history.is_empty());
+    assert_eq!(config.resume.current_image, None);
+    assert!(config.resume.round_seen.is_empty());
+    assert!(config.resume.history.is_empty());
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn a_non_utf8_current_image_skips_the_resume_save() {
     sync.save_resume_state(&bad, &[bad.clone()], &[bad.clone()]);
     // 整份跳过：不落盘、不记失败日志（跳过不是失败）。
     let config = ConfigStore::load(&config_path).config().clone();
-    assert_eq!(config.general.current_image, None);
+    assert_eq!(config.resume.current_image, None);
     assert!(!log_path.exists());
 }
 
@@ -585,4 +585,209 @@ fn active_edge_dock_skips_cascade_offset_for_new_instance_while_keeping_saved_po
     );
     assert_eq!(package3.host.saved_position, Some([1500.0, 300.0]));
     assert_eq!(package3.host.saved_geom, (Some(1500), Some(300), 420, 320));
+}
+
+#[test]
+fn two_instances_after_reboot_preserve_independent_resume_in_sequential_and_random_modes() {
+    use moe_frame::{
+        app_core::{Effect, FrameCore, Intent, View},
+        gesture::GestureThresholds,
+    };
+
+    fn thresholds() -> GestureThresholds {
+        GestureThresholds {
+            drag_threshold: [4.0, 4.0],
+            double_click_ms: 500,
+            double_click_dist: [4.0, 4.0],
+        }
+    }
+
+    struct SimFrame {
+        sync: ConfigSync,
+        core: FrameCore,
+        library: Vec<PathBuf>,
+        now_ms: u64,
+    }
+
+    impl SimFrame {
+        fn launch(
+            config_path: &Path,
+            log_path: &Path,
+            instance_number: u32,
+            folder: &Path,
+            library: Vec<PathBuf>,
+            mode: Option<PlaybackMode>,
+        ) -> Self {
+            let mut reg = FakeStore {
+                actual: true,
+                ..Default::default()
+            };
+            let (mut sync, package) =
+                ConfigSync::startup_for_instance(config_path, log_path, &mut reg, instance_number);
+            sync.set_running_marker(true);
+            let mut core = FrameCore::new(package.core, thresholds());
+            if let Some(m) = mode {
+                for effect in core.handle(Intent::PlaybackModeSelected(m)) {
+                    if let Effect::SavePlaybackMode(saved) = effect {
+                        sync.save_playback_mode(saved);
+                    }
+                }
+            }
+            let mut sim = Self {
+                sync,
+                core,
+                library,
+                now_ms: 0,
+            };
+            let initial = sim.core.handle(Intent::Started);
+            sim.drive(initial, Some(folder));
+            sim
+        }
+
+        fn drive(&mut self, initial: Vec<Effect>, pick_folder: Option<&Path>) {
+            let mut queue = initial;
+            while !queue.is_empty() {
+                let mut next = Vec::new();
+                for effect in queue {
+                    match effect {
+                        Effect::PickFolder => {
+                            let folder = pick_folder.expect("folder").to_path_buf();
+                            next.extend(self.core.handle(Intent::FolderPicked(folder)));
+                        }
+                        Effect::SaveFolder(folder) => self.sync.save_folder(&folder),
+                        Effect::Scan(_) => {
+                            next.extend(
+                                self.core
+                                    .handle(Intent::ScanCompleted(self.library.clone())),
+                            );
+                        }
+                        Effect::Load { candidates } => {
+                            self.now_ms += 1000;
+                            next.extend(self.core.handle(Intent::LoadCompleted {
+                                shown: candidates.first().cloned(),
+                                now_ms: self.now_ms,
+                            }));
+                        }
+                        Effect::StartTransition { .. } => {
+                            self.now_ms += 600;
+                            next.extend(self.core.handle(Intent::TransitionCompleted {
+                                now_ms: self.now_ms,
+                            }));
+                        }
+                        Effect::SavePlaybackMode(m) => self.sync.save_playback_mode(m),
+                        Effect::SaveResumeState {
+                            current,
+                            seen,
+                            history,
+                        } => self.sync.save_resume_state(&current, &seen, &history),
+                        Effect::ClearResumeState => self.sync.clear_resume_state(),
+                        _ => {}
+                    }
+                }
+                queue = next;
+            }
+        }
+
+        fn next_image(&mut self) -> PathBuf {
+            let effects = self.core.handle(Intent::NextRequested);
+            self.drive(effects, None);
+            self.current()
+        }
+
+        fn current(&self) -> PathBuf {
+            match self.core.view() {
+                View::Showing(p) => p,
+                other => panic!("expected Showing, got {other:?}"),
+            }
+        }
+    }
+
+    let lib = |folder: &str, prefix: &str| {
+        let dir = PathBuf::from(folder);
+        let files = (1..=5)
+            .map(|i| dir.join(format!("{prefix}_{i}.jpg")))
+            .collect::<Vec<_>>();
+        (dir, files)
+    };
+
+    // 1. 顺序模式：双开分别切图后模拟重启（无正常退出），各自接着上次停下的位置往后播。
+    {
+        let root = temp_root("config-sync", "reboot-two-seq");
+        let (config_path, log_path) = paths(&root);
+        let (folder_a, lib_a) = lib(r"E:\picture\FolderA", "a");
+        let (folder_b, lib_b) = lib(r"E:\picture\FolderB", "b");
+
+        let (last_a, last_b) = {
+            let mut inst1 = SimFrame::launch(
+                &config_path,
+                &log_path,
+                1,
+                &folder_a,
+                lib_a.clone(),
+                Some(PlaybackMode::Sequential),
+            );
+            let mut inst2 =
+                SimFrame::launch(&config_path, &log_path, 2, &folder_b, lib_b.clone(), None);
+            inst1.next_image();
+            inst1.next_image();
+            inst2.next_image();
+            inst2.next_image();
+            inst1.next_image();
+            (inst1.current(), inst2.current())
+        };
+        assert_eq!(last_a, lib_a[3]);
+        assert_eq!(last_b, lib_b[2]);
+
+        let mut inst1 =
+            SimFrame::launch(&config_path, &log_path, 1, &folder_a, lib_a.clone(), None);
+        let mut inst2 =
+            SimFrame::launch(&config_path, &log_path, 2, &folder_b, lib_b.clone(), None);
+        assert_eq!(inst1.current(), last_a);
+        assert_eq!(inst2.current(), last_b);
+        assert_eq!(inst1.next_image(), lib_a[4]);
+        assert_eq!(inst2.next_image(), lib_b[3]);
+    }
+
+    // 2. 随机模式：双开各看 3 张后模拟重启，重启后各自先把剩余未看 2 张看完才开新一轮。
+    {
+        let root = temp_root("config-sync", "reboot-two-rand");
+        let (config_path, log_path) = paths(&root);
+        let (folder_a, lib_a) = lib(r"E:\picture\FolderA", "a");
+        let (folder_b, lib_b) = lib(r"E:\picture\FolderB", "b");
+
+        let (seen_a, last_a, seen_b, last_b) = {
+            let mut inst1 = SimFrame::launch(
+                &config_path,
+                &log_path,
+                1,
+                &folder_a,
+                lib_a.clone(),
+                Some(PlaybackMode::Random),
+            );
+            let mut inst2 =
+                SimFrame::launch(&config_path, &log_path, 2, &folder_b, lib_b.clone(), None);
+            let mut seen_a = vec![inst1.current()];
+            let mut seen_b = vec![inst2.current()];
+            seen_a.push(inst1.next_image());
+            seen_a.push(inst1.next_image());
+            seen_b.push(inst2.next_image());
+            seen_b.push(inst2.next_image());
+            (seen_a, inst1.current(), seen_b, inst2.current())
+        };
+
+        let mut inst1 =
+            SimFrame::launch(&config_path, &log_path, 1, &folder_a, lib_a.clone(), None);
+        let mut inst2 =
+            SimFrame::launch(&config_path, &log_path, 2, &folder_b, lib_b.clone(), None);
+        assert_eq!(inst1.current(), last_a);
+        assert_eq!(inst2.current(), last_b);
+        for _ in 0..2 {
+            let next = inst1.next_image();
+            assert!(!seen_a.contains(&next), "inst1 repeated {next:?}");
+        }
+        for _ in 0..2 {
+            let next = inst2.next_image();
+            assert!(!seen_b.contains(&next), "inst2 repeated {next:?}");
+        }
+    }
 }

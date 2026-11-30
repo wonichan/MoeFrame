@@ -5,17 +5,24 @@
 //! `show_filename`）只保存与修复，不驱动行为；`animation` 已由切换动画专题
 //! 工单 01 转正，驱动核心转场。
 //!
-//! 多实例口径（多实例吸附专题工单 01）：一份文件加 `[[instances]]`
-//! 实例段——每段按实例编号存该实例的 `image_folder` 与 `window`
-//! 几何，其余段（recursive / playback / display / general）是全局
-//! 共享设置。`Config` 里的 `image_folder` / `window` 永远指本实例
-//! 那一段；写入纪律是每次写回先重读磁盘当前文档，只改自己那一段
-//! 与全局段中本次确实改动的键，禁止凭内存副本整文件覆写（双开时
-//! 后写者不得回滚先写者的字段）。老配置没有实例段时迁移一次：
-//! 1 号继承顶层 `image_folder` 与 `[window]`，原字段随之移除。
+//! 多实例口径（多实例吸附专题工单 01 + 续播隔离修复）：一份文件加 `[[instances]]`
+//! 实例段——每段按实例编号存该实例的 `image_folder`、`window` 几何、`running` 标记
+//! 以及跨启动续播状态（`current_image` / `round_seen` / `history`），其余段
+//! （recursive / playback / display / general / move_targets）是全局共享设置。
+//! `Config` 里的 `image_folder` / `window` / `resume` 永远指本实例那一段；写入纪律
+//! 是持跨进程文件锁重读磁盘当前文档，只改自己那一段与全局段中本次确实改动的键，
+//! 并经同目录临时文件原子替换落盘，禁止凭内存副本整文件覆写。老配置没有实例段或
+//! 续播状态仍在 `[general]` 时自动迁移一次并清理旧键。
 
 use crate::{edge_dock::EdgeDock, playlist::HISTORY_LIMIT, window_geom::Insets};
-use std::{fs, io, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
+};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 pub const MIN_INTERVAL_SECS: i64 = 3;
@@ -151,8 +158,27 @@ impl Default for WindowConfig {
     }
 }
 
-/// 一个实例段的落盘内容（多实例吸附专题工单 01）：编号、图库与
-/// 窗口几何。全局共享设置不在段里，仍在 `Config` 的其余字段。
+/// 一个实例段的跨启动续播状态（ADR-0002 / 多实例隔离）：当前图、本轮进度与
+/// 实际历史（最近 512 条）。每个相框实例独立读写自己段内的续播状态，避免多开
+/// 时不同相框切图互相覆写导致重启后从头开始。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResumeConfig {
+    /// 上次成功显示的图片（工单 13 跨启动恢复）。
+    pub current_image: Option<String>,
+    /// 本轮进度：本轮成功显示过的路径（工单 13，与历史分开保存，ADR-0002）。
+    pub round_seen: Vec<String>,
+    /// 实际历史：成功显示顺序，最近 512 条（工单 13）。
+    pub history: Vec<String>,
+}
+
+impl ResumeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.current_image.is_none() && self.round_seen.is_empty() && self.history.is_empty()
+    }
+}
+
+/// 一个实例段的落盘内容（多实例吸附专题工单 01 + 续播隔离）：编号、图库、
+/// 窗口几何、在运行标记与续播状态。全局共享设置不在段里，仍在 `Config` 的其余字段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceConfig {
     pub number: u32,
@@ -162,6 +188,8 @@ pub struct InstanceConfig {
     /// 退出清除，崩溃残留不清；1 号实例启动时据它（配合编号锁的存
     /// 活判断）决定自启恢复要拉起哪些编号。缺失按 false 处理。
     pub running: bool,
+    /// 本实例的跨启动续播状态（当前图、本轮进度、历史）。
+    pub resume: ResumeConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,12 +307,6 @@ pub struct GeneralConfig {
     /// 贴边停靠全局模式（贴边停靠专题工单 01）：默认关闭；全实例
     /// 共享并经全局同步只读热同步。
     pub edge_dock: EdgeDock,
-    /// 上次成功显示的图片（工单 13 跨启动恢复）。
-    pub current_image: Option<String>,
-    /// 本轮进度：本轮成功显示过的路径（工单 13，与历史分开保存，ADR-0002）。
-    pub round_seen: Vec<String>,
-    /// 实际历史：成功显示顺序，最近 512 条（工单 13）。
-    pub history: Vec<String>,
 }
 
 /// 常用移动目录条目（图片整理专题工单 02）：全局共享，按配置顺序
@@ -356,6 +378,8 @@ pub struct Config {
     pub recursive: bool,
     /// 本实例的窗口几何：取自本实例的实例段。
     pub window: WindowConfig,
+    /// 本实例的跨启动续播状态：取自本实例的实例段，与图库同口径隔离。
+    pub resume: ResumeConfig,
     /// 本进程的实例编号（身份）：本配置视图所属的实例段编号。
     pub instance_number: u32,
     /// 全部实例段的快照（含本实例段）：供宿主找上一扇的位置等
@@ -375,12 +399,14 @@ impl Default for Config {
             image_folder: None,
             recursive: true,
             window: WindowConfig::default(),
+            resume: ResumeConfig::default(),
             instance_number: 1,
             instances: vec![InstanceConfig {
                 number: 1,
                 image_folder: None,
                 window: WindowConfig::default(),
                 running: false,
+                resume: ResumeConfig::default(),
             }],
             playback: PlaybackConfig {
                 mode: PlaybackMode::Random,
@@ -398,9 +424,6 @@ impl Default for Config {
                 autostart: false,
                 window_snap: true,
                 edge_dock: EdgeDock::OFF,
-                current_image: None,
-                round_seen: Vec::new(),
-                history: Vec::new(),
             },
             move_targets: Vec::new(),
         }
@@ -435,7 +458,11 @@ impl ConfigStore {
     pub fn load_for_instance(path: &Path, instance_number: u32) -> Self {
         let instance_number = instance_number.max(1);
         let mut repaired = false;
-        let mut document = match fs::read_to_string(path) {
+        let raw_text = {
+            let _read_lock = acquire_shared_lock(path);
+            fs::read_to_string(path)
+        };
+        let mut document = match raw_text {
             Ok(text) => match text.parse::<DocumentMut>() {
                 Ok(document) => document,
                 Err(_) => {
@@ -457,10 +484,9 @@ impl ConfigStore {
         };
         if repaired {
             // 修复写回也走写入纪律的唯一通道（审查修复 S2）：update
-            // 会重读磁盘当前文档并在新文档上重跑修复/迁移（修复与
+            // 会持锁重读磁盘当前文档并在新文档上重跑修复/迁移（修复与
             // 迁移都是幂等的），另一个实例在首次读入之后刚写下的
-            // 字段不会被本实例的启动快照覆写——此前这里直接拿首次
-            // 读入的文档整表写回，与 setter 的纪律不一致。
+            // 字段不会被本实例的启动快照覆写。
             // A failed write-back must not crash startup; the in-memory config is already legal.
             let _ = store.update(|_, _| {});
         }
@@ -476,15 +502,16 @@ impl ConfigStore {
         self.instance_number
     }
 
-    /// 单字段保存的共用骨架（写入纪律的唯一通道）：重读磁盘当前
-    /// 文档 → 在新文档上重解析配置视图 → 只施加本次改动 → 写回。
-    /// 几何落盘、设置落盘、退出冲刷、迁移写回与 load 的修复写回
-    /// 全部经这里（load 以空改动调用，借它的重读-重解析把修复落
-    /// 到磁盘当前文档上），不存在第二条整文件覆写路径。
+    /// 单字段保存的共用骨架（写入纪律的唯一通道）：持跨进程互斥锁
+    /// 重读磁盘当前文档 → 在新文档上重解析配置视图 → 只施加本次改动
+    /// → 经同目录临时文件原子替换写回。几何落盘、续播落盘、设置落盘、
+    /// 退出冲刷、迁移写回与 load 的修复写回全部经这里，消除双开并发
+    /// 丢失更新与写半截撕裂读。
     fn update(
         &mut self,
         apply: impl FnOnce(&mut toml_edit::DocumentMut, &mut Config),
     ) -> io::Result<()> {
+        let _write_lock = acquire_exclusive_lock(&self.path)?;
         let mut document = match fs::read_to_string(&self.path) {
             Ok(text) => match text.parse::<DocumentMut>() {
                 Ok(document) => document,
@@ -584,7 +611,11 @@ impl ConfigStore {
     /// 盘上文档的字段修复只在内存副本上做，落盘仍归各实例自己的
     /// 写入纪律通道。读不出或不可解析时返回当前内存里的全局值。
     pub fn reload_globals(&mut self) -> crate::global_sync::GlobalSettings {
-        if let Ok(text) = fs::read_to_string(&self.path) {
+        let raw_text = {
+            let _read_lock = acquire_shared_lock(&self.path);
+            fs::read_to_string(&self.path)
+        };
+        if let Ok(text) = raw_text {
             if let Ok(mut document) = text.parse::<DocumentMut>() {
                 let mut repaired = false;
                 let fresh = parse_document(&mut document, self.instance_number, &mut repaired);
@@ -702,8 +733,9 @@ impl ConfigStore {
         })
     }
 
-    /// 保存跨启动恢复状态（工单 13）：当前图、本轮进度与历史一并落盘（同属
-    /// 一次成功显示的提交），历史只留最近 512 条；其余字段原样保留。
+    /// 保存本实例的跨启动恢复状态（工单 13 + 多实例隔离）：当前图、本轮进度与
+    /// 历史一并落盘到本实例自己的 `[[instances]]` 段中，历史只留最近 512 条；
+    /// 其余实例段与全局字段原样保留。
     pub fn save_resume_state(
         &mut self,
         current: Option<&str>,
@@ -714,23 +746,32 @@ impl ConfigStore {
         let seen = seen.to_vec();
         let mut history = history.to_vec();
         keep_newest_history(&mut history);
+        let number = self.instance_number;
         self.update(|document, config| {
-            let seen_item = string_array_item(&seen);
-            let history_item = string_array_item(&history);
-            let Some(general) = document["general"].as_table_mut() else {
+            let Some(entry) = instance_table_mut(document, number) else {
                 return;
             };
             match &current {
-                Some(path) => general["current_image"] = value(path.clone()),
+                Some(path) => entry["current_image"] = value(path.clone()),
                 None => {
-                    general.remove("current_image");
+                    entry.remove("current_image");
                 }
             }
-            general["round_seen"] = seen_item;
-            general["history"] = history_item;
-            config.general.current_image = current;
-            config.general.round_seen = seen;
-            config.general.history = history;
+            if seen.is_empty() {
+                entry.remove("round_seen");
+            } else {
+                entry["round_seen"] = string_array_item(&seen);
+            }
+            if history.is_empty() {
+                entry.remove("history");
+            } else {
+                entry["history"] = string_array_item(&history);
+            }
+            config.resume = ResumeConfig {
+                current_image: current,
+                round_seen: seen,
+                history,
+            };
         })
     }
 
@@ -743,11 +784,104 @@ impl ConfigStore {
     }
 
     fn write(&self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        atomic_write_file(&self.path, &self.document.to_string())
+    }
+}
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn config_lock_path(config_path: &Path) -> PathBuf {
+    let mut name = config_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("config.toml"));
+    name.push(".lock");
+    config_path.with_file_name(name)
+}
+
+fn acquire_shared_lock(config_path: &Path) -> Option<fs::File> {
+    let parent = config_path.parent()?;
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        return None;
+    }
+    let lock_path = config_lock_path(config_path);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+fn acquire_exclusive_lock(config_path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.path, self.document.to_string())
     }
+    let lock_path = config_lock_path(config_path);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if path.is_dir() {
+        return Err(io::Error::other("config target path is a directory"));
+    }
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("config.toml"));
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_result = (|| -> io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(content.as_bytes())?;
+        tmp_file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && !path.is_dir() => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to replace config file")))
 }
 
 fn default_document() -> DocumentMut {
@@ -763,13 +897,7 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
     let root = document.as_table_mut();
 
     let recursive = repair_bool(root, "recursive", true, repaired);
-    let instances = repair_instances(root, instance_number, repaired);
-    let mine = instances
-        .iter()
-        .find(|instance| instance.number == instance_number)
-        .expect("repair_instances ensures the own section exists");
-    let image_folder = mine.image_folder.clone();
-    let window = mine.window.clone();
+    let mut instances = repair_instances(root, instance_number, repaired);
 
     let playback_table = ensure_table(root, "playback", repaired);
     let mode = match playback_table.get("mode").and_then(Item::as_str) {
@@ -882,31 +1010,25 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
             EdgeDock::OFF
         }
     };
-    let current_image = match general_table.get("current_image") {
-        Some(item) => match item.as_str() {
-            Some(text) => Some(text.to_owned()),
-            None => {
-                general_table.remove("current_image");
-                *repaired = true;
-                None
-            }
-        },
-        None => None,
-    };
-    // 本轮进度与历史分别校验：一个字段损坏只丢弃它自己（工单 13 准则 7）。
-    let round_seen = repair_path_list(general_table, "round_seen", repaired);
-    let mut history = repair_path_list(general_table, "history", repaired);
-    if history.len() > HISTORY_LIMIT {
-        keep_newest_history(&mut history);
-        general_table["history"] = string_array_item(&history);
-        *repaired = true;
+    let legacy_resume = extract_legacy_general_resume(general_table, repaired);
+    if let Some(legacy_resume) = legacy_resume {
+        migrate_legacy_resume_into_instance(root, &mut instances, instance_number, legacy_resume);
     }
     let move_targets = repair_move_targets(root, repaired);
+
+    let mine = instances
+        .iter()
+        .find(|instance| instance.number == instance_number)
+        .expect("repair_instances ensures the own section exists");
+    let image_folder = mine.image_folder.clone();
+    let window = mine.window.clone();
+    let resume = mine.resume.clone();
 
     Config {
         image_folder,
         recursive,
         window,
+        resume,
         instance_number,
         instances,
         playback: PlaybackConfig {
@@ -929,9 +1051,6 @@ fn parse_document(document: &mut DocumentMut, instance_number: u32, repaired: &m
             autostart,
             window_snap,
             edge_dock,
-            current_image,
-            round_seen,
-            history,
         },
         move_targets,
     }
@@ -1181,11 +1300,13 @@ fn repair_instances(
             },
             None => false,
         };
+        let resume = repair_resume_fields(entry, repaired);
         instances.push(InstanceConfig {
             number,
             image_folder,
             window,
             running,
+            resume,
         });
         index += 1;
     }
@@ -1202,10 +1323,146 @@ fn repair_instances(
             image_folder: None,
             window: WindowConfig::default(),
             running: false,
+            resume: ResumeConfig::default(),
         });
         *repaired = true;
     }
     instances
+}
+
+/// 一张表内（实例段或旧版 `[general]`）的续播三字段校验与修复：
+/// - `current_image` 非字符串删键按缺失；
+/// - `round_seen` / `history` 分别走路径列表校验，损坏只丢弃自身；
+/// - `history` 超 512 条截留最新并写回。
+fn repair_resume_fields(table: &mut Table, repaired: &mut bool) -> ResumeConfig {
+    let current_image = match table.get("current_image") {
+        Some(item) => match item.as_str() {
+            Some(text) => Some(text.to_owned()),
+            None => {
+                table.remove("current_image");
+                *repaired = true;
+                None
+            }
+        },
+        None => None,
+    };
+    let round_seen = repair_path_list(table, "round_seen", repaired);
+    let mut history = repair_path_list(table, "history", repaired);
+    if history.len() > HISTORY_LIMIT {
+        keep_newest_history(&mut history);
+        table["history"] = string_array_item(&history);
+        *repaired = true;
+    }
+    ResumeConfig {
+        current_image,
+        round_seen,
+        history,
+    }
+}
+
+/// 从旧版 `[general]` 提取并移除全局续播三键（一次迁移）：
+/// 只要 `[general]` 出现任一键即移除并标记 repaired，返回非空的合法状态供写入目标实例段。
+fn extract_legacy_general_resume(
+    general_table: &mut Table,
+    repaired: &mut bool,
+) -> Option<ResumeConfig> {
+    let has_any = general_table.get("current_image").is_some()
+        || general_table.get("round_seen").is_some()
+        || general_table.get("history").is_some();
+    if !has_any {
+        return None;
+    }
+    let resume = repair_resume_fields(general_table, repaired);
+    general_table.remove("current_image");
+    general_table.remove("round_seen");
+    general_table.remove("history");
+    *repaired = true;
+    if resume.is_empty() {
+        None
+    } else {
+        Some(resume)
+    }
+}
+
+fn path_belongs_to_folder(path: &str, folder: &str) -> bool {
+    let folder_key = normalize_move_target_path(folder);
+    let path_key = normalize_move_target_path(path);
+    if folder_key.is_empty() || !path_key.starts_with(&folder_key) {
+        return false;
+    }
+    if folder_key.ends_with('\\') || folder_key.ends_with('/') {
+        return true;
+    }
+    matches!(
+        path_key.as_bytes().get(folder_key.len()),
+        Some(b'\\') | Some(b'/')
+    )
+}
+
+/// 将旧版 `[general]` 的续播状态迁入最匹配的空闲实例段：
+/// 优先按 `current_image` 所属图库匹配路径最长的实例段（避免双开升级后把 2 号的进度误归 1 号），
+/// 无匹配时回退到 1 号段（单实例老配置同路），仍无则回退到当前实例段。
+fn migrate_legacy_resume_into_instance(
+    root: &mut Table,
+    instances: &mut [InstanceConfig],
+    fallback_number: u32,
+    legacy: ResumeConfig,
+) {
+    let matched_number = legacy.current_image.as_deref().and_then(|current| {
+        instances
+            .iter()
+            .filter(|inst| inst.resume.is_empty())
+            .filter_map(|inst| {
+                let folder = inst.image_folder.as_deref()?;
+                if path_belongs_to_folder(current, folder) {
+                    Some((inst.number, normalize_move_target_path(folder).len()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(_, folder_len)| *folder_len)
+            .map(|(number, _)| number)
+    });
+    let target_number = matched_number
+        .or_else(|| {
+            instances
+                .iter()
+                .find(|inst| inst.number == 1 && inst.resume.is_empty())
+                .map(|inst| inst.number)
+        })
+        .or_else(|| {
+            instances
+                .iter()
+                .find(|inst| inst.number == fallback_number && inst.resume.is_empty())
+                .map(|inst| inst.number)
+        });
+    let Some(target_number) = target_number else {
+        return;
+    };
+    if let Some(array) = root
+        .get_mut("instances")
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        if let Some(entry) = array.iter_mut().find(|entry| {
+            entry.get("number").and_then(Item::as_integer) == Some(i64::from(target_number))
+        }) {
+            if let Some(current) = &legacy.current_image {
+                entry["current_image"] = value(current.clone());
+            }
+            if !legacy.round_seen.is_empty() {
+                entry["round_seen"] = string_array_item(&legacy.round_seen);
+            }
+            if !legacy.history.is_empty() {
+                entry["history"] = string_array_item(&legacy.history);
+            }
+        }
+    }
+    if let Some(target) = instances
+        .iter_mut()
+        .find(|inst| inst.number == target_number)
+    {
+        target.resume = legacy;
+    }
 }
 
 /// 迁移本体：顶层图库与 `[window]` 读出后写成 1 号段并移除原字段。
@@ -1302,19 +1559,51 @@ fn refresh_instance_view(document: &DocumentMut, number: u32, config: &mut Confi
                 .get("running")
                 .and_then(Item::as_bool)
                 .unwrap_or(false);
+            let resume = read_resume_fields(entry);
             instances.push(InstanceConfig {
                 number: raw as u32,
                 image_folder,
                 window,
                 running,
+                resume,
             });
         }
     }
     if let Some(mine) = instances.iter().find(|seen| seen.number == number) {
         config.image_folder = mine.image_folder.clone();
         config.window = mine.window.clone();
+        config.resume = mine.resume.clone();
     }
     config.instances = instances;
+}
+
+fn read_resume_fields(table: &Table) -> ResumeConfig {
+    let current_image = table
+        .get("current_image")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+    let round_seen = read_path_list(table, "round_seen");
+    let mut history = read_path_list(table, "history");
+    keep_newest_history(&mut history);
+    ResumeConfig {
+        current_image,
+        round_seen,
+        history,
+    }
+}
+
+fn read_path_list(table: &Table, key: &str) -> Vec<String> {
+    let Some(array) = table.get(key).and_then(Item::as_array) else {
+        return Vec::new();
+    };
+    let mut values = Vec::with_capacity(array.len());
+    for entry in array.iter() {
+        let Some(text) = entry.as_str() else {
+            return Vec::new();
+        };
+        values.push(text.to_owned());
+    }
+    values
 }
 
 /// 历史只留最近 512 条（保存与修复共用同一条上限规则）。

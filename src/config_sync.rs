@@ -361,20 +361,17 @@ impl ConfigSync {
     }
 }
 
-/// 续播数据装配（工单 13）：三字段全空视为无恢复数据；任一非空即
-/// 按字段原样交给核心，字段级校验在恢复构造里做。
+/// 续播数据装配（工单 13 + 多实例隔离）：取本实例段的续播状态，三字段全空
+/// 视为无恢复数据；任一非空即按字段原样交给核心，字段级校验在恢复构造里做。
 fn resume_data(config: &crate::config::Config) -> Option<ResumeData> {
-    let general = &config.general;
-    if general.current_image.is_none()
-        && general.round_seen.is_empty()
-        && general.history.is_empty()
-    {
+    let resume = &config.resume;
+    if resume.is_empty() {
         return None;
     }
     Some(ResumeData {
-        current: general.current_image.clone().map(PathBuf::from),
-        seen: general.round_seen.iter().map(PathBuf::from).collect(),
-        history: general.history.iter().map(PathBuf::from).collect(),
+        current: resume.current_image.clone().map(PathBuf::from),
+        seen: resume.round_seen.iter().map(PathBuf::from).collect(),
+        history: resume.history.iter().map(PathBuf::from).collect(),
     })
 }
 
