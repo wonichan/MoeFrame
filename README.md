@@ -212,3 +212,15 @@ docs/adr/                       已接受的架构决定
 .scratch/                       各专题规格（spec.md）与实施工单（issues/）
 .agents/notes/                  工程决定笔记
 ```
+## 支持与打赏
+
+MoeFrame 由个人利用业余时间开发，免费使用，没有任何付费功能或功能限制。
+如果它让你的桌面开心了一点，可以请作者喝杯奶茶——纯自愿，不打赏不影响任何功能，
+提 Issue 和建议同样是很大的支持。
+
+<!-- 上线前替换：
+     1) 微信赞赏码：把赞赏码图片存为 assets/donate-wechat.png，删掉下面一行的注释符号即可显示。
+     2) 爱发电：把 href 换成你的爱发电主页链接后，删掉该行的注释符号。
+<p align="center"><img src="assets/donate-wechat.png" alt="微信赞赏码" width="240"></p>
+<p align="center"><a href="https://afdian.com/a/你的爱发电ID">爱发电主页</a></p>
+-->
