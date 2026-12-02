@@ -97,6 +97,7 @@ mod tests {
 /// 宿主持有的在飞转场：种类/方向/时长全部来自核心的
 /// `StartTransition` 事件，宿主不自选、不重抽随机。
 pub(crate) struct HostTransition {
+    pub(crate) target: PathBuf,
     pub(crate) kind: ConcreteAnimation,
     pub(crate) direction: Direction,
     pub(crate) started_ms: u64,
@@ -108,6 +109,7 @@ pub(crate) struct HostTransition {
 
 impl HostTransition {
     pub(crate) fn new(
+        target: PathBuf,
         kind: ConcreteAnimation,
         direction: Direction,
         started_ms: u64,
@@ -117,6 +119,7 @@ impl HostTransition {
             ^ 0xD1B5_4A32_D192_ED03
             ^ (kind as u64 + 1).wrapping_mul(0xA076_1D64_78BD_642F);
         Self {
+            target,
             kind,
             direction,
             started_ms,
@@ -263,6 +266,7 @@ impl FrameApp {
     pub(crate) fn begin_transition(
         &mut self,
         ctx: &egui::Context,
+        target: PathBuf,
         animation: ConcreteAnimation,
         direction: Direction,
         duration_ms: u64,
@@ -275,6 +279,7 @@ impl FrameApp {
             return;
         }
         self.transition = Some(HostTransition::new(
+            target,
             animation,
             direction,
             now_ms(ctx),
@@ -307,6 +312,7 @@ impl FrameApp {
         if self.core.view() == View::Empty {
             self.texture = None;
             self.pipeline.clear_current();
+            self.reset_hover_path(now_ms(ctx));
         }
     }
 

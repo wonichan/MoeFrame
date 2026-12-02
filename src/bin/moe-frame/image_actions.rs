@@ -410,6 +410,7 @@ impl FrameApp {
             self.transition = None;
             self.clear_held_autoplay();
             self.pipeline.drop_incoming();
+            self.reset_hover_path(now_ms(ctx));
         }
         self.dispatch(ctx, effects);
         if became_empty {

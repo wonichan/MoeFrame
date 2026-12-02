@@ -72,6 +72,46 @@ struct PendingViewportSize {
 fn display_image_aspect(image: &DisplayImage) -> f32 {
     image.source_pixels[0] as f32 / image.source_pixels[1] as f32
 }
+
+fn has_active_pointer_moved(events: &[egui::Event]) -> bool {
+    let mut moved = false;
+    for event in events {
+        match event {
+            egui::Event::PointerMoved(_) => moved = true,
+            egui::Event::PointerGone => moved = false,
+            _ => {}
+        }
+    }
+    moved
+}
+
+/// 裁决指针是否位于画面区域内，以及是否应由本帧新到达的 `Event::PointerMoved`
+/// 清除 Win32 离开标志：真实窗口（`hwnd != 0`）结合 `WM_MOUSELEAVE` 判定，
+/// 无头测试（`hwnd == 0`）仅依赖 egui `hover_pos()`。
+pub(crate) fn resolve_hover_inside_image(
+    hwnd: isize,
+    image_rect: egui::Rect,
+    hover_pos: Option<egui::Pos2>,
+    events: &[egui::Event],
+    win32_pointer_left: bool,
+) -> (bool, bool) {
+    let mut clear_left = false;
+    let effective_left = if hwnd != 0 {
+        if has_active_pointer_moved(events) {
+            clear_left = true;
+            false
+        } else {
+            win32_pointer_left
+        }
+    } else {
+        false
+    };
+    let inside = !effective_left
+        && image_rect.width() > 0.0
+        && image_rect.height() > 0.0
+        && hover_pos.is_some_and(|pos| image_rect.contains(pos));
+    (inside, clear_left)
+}
 pub(crate) struct FrameApp {
     pub(crate) core: FrameCore,
     pub(crate) sync: ConfigSync,
@@ -225,14 +265,15 @@ impl FrameApp {
                     let _ = self.command_tx.send(Command::Scan { folder });
                 }
                 Effect::StartTransition {
+                    to,
                     animation,
                     direction,
                     duration_ms,
                     ..
                 } => {
-                    // 不再秒回完成：宿主持转场状态按墙钟绘制，到期
+                    // 不再秒回完成：宿主持切换动画状态按墙钟绘制，到期
                     // 由 advance_transition 回送（工单 02 骨架）。
-                    self.begin_transition(ctx, animation, direction, duration_ms);
+                    self.begin_transition(ctx, to, animation, direction, duration_ms);
                 }
                 Effect::Load { candidates } => {
                     // 序号与在飞口径记账归显示数据管线：回送按序号裁决，
@@ -289,6 +330,10 @@ impl FrameApp {
                     }
                     self.dock.pending_resize = None;
                     super::snap_subclass::clear_completed_gesture();
+                    if self.hwnd != 0 {
+                        super::snap_subclass::mark_pointer_left_on_hide();
+                    }
+                    self.reset_hover_path(now_ms(ctx));
                 }
                 Effect::ShowFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -439,34 +484,98 @@ impl FrameApp {
         )
     }
 
-    /// 当前有图显示时返回相对于当前相框图库根目录的展示路径；空状态返回 None。
-    pub(crate) fn hover_relative_path(&self) -> Option<String> {
+    /// 当前有图显示（切换动画期间优先取目标新图）时返回用于悬停相对路径浮层的图片路径；
+    /// 空状态返回 None。
+    pub(crate) fn hover_image_path(&self) -> Option<PathBuf> {
+        if !matches!(self.core.view(), View::Showing(_)) {
+            return None;
+        }
+        if let Some(transition) = &self.transition {
+            if self.texture.is_some() && self.incoming.is_some() {
+                return Some(transition.target.clone());
+            }
+            return None;
+        }
         self.texture.as_ref()?;
         match self.core.view() {
-            View::Showing(path) => Some(moe_frame::hover_path::relative_display_path(
-                self.core.folder().map(PathBuf::as_path),
-                &path,
-            )),
+            View::Showing(path) => Some(path),
             View::Empty => None,
         }
     }
 
-    /// 每帧根据指针是否落在画面区域内及是否有图显示更新悬停相对路径浮层状态机。
+    /// 当前有图显示时返回相对于当前相框图库根目录的展示路径；空状态返回 None。
+    pub(crate) fn hover_relative_path(&self) -> Option<String> {
+        let path = self.hover_image_path()?;
+        Some(moe_frame::hover_path::relative_display_path(
+            self.core.folder().map(PathBuf::as_path),
+            &path,
+        ))
+    }
+
+    /// 立即清零并复位悬停相对路径浮层状态。
+    pub(crate) fn reset_hover_path(&mut self, now: u64) {
+        self.hover_frame = self.hover_path.update(false, true, now);
+    }
+
+    /// 判断悬停相对路径浮层当前是否应立即抑制并清零隐藏：
+    /// 无图空状态、相框隐藏、原生拖动/缩放手势、1.5 秒轻提示激活、或任一弹出菜单打开。
+    pub(crate) fn hover_path_suppressed(&self, ctx: &egui::Context) -> bool {
+        self.hover_image_path().is_none()
+            || !self.core.frame_visible()
+            || self.native_gesture.is_some()
+            || self.toast.is_some()
+            || egui::Popup::is_any_open(ctx)
+    }
+
+    /// 帧尾在右键菜单、拖动/缩放与图片文件操作之后同步抑制状态：
+    /// 若本帧绘制阶段已画出浮层但随后进入抑制态，立即清零并请求重绘消除残留。
+    pub(crate) fn sync_hover_path_suppression(&mut self, ctx: &egui::Context, now: u64) {
+        let was_painted_visible = self.hover_frame.opacity > 0.0;
+        if self.hover_path_suppressed(ctx) {
+            self.reset_hover_path(now);
+            if was_painted_visible {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 每帧根据指针是否落在画面区域内及当前抑制条件更新悬停相对路径浮层状态机。
     pub(crate) fn update_hover_path(
         &mut self,
         ctx: &egui::Context,
         image_rect: egui::Rect,
         now: u64,
     ) {
-        let has_image = self.texture.is_some() && matches!(self.core.view(), View::Showing(_));
-        let inside_image = has_image
-            && image_rect.width() > 0.0
-            && image_rect.height() > 0.0
-            && ctx
-                .input(|input| input.pointer.hover_pos())
-                .is_some_and(|pos| image_rect.contains(pos));
-        let suppressed = !has_image;
+        let win32_left = if self.hwnd != 0 {
+            super::snap_subclass::pointer_left()
+        } else {
+            false
+        };
+        if self.update_hover_path_for(ctx, image_rect, now, win32_left) && self.hwnd != 0 {
+            super::snap_subclass::clear_pointer_left();
+        }
+    }
+
+    pub(crate) fn update_hover_path_for(
+        &mut self,
+        ctx: &egui::Context,
+        image_rect: egui::Rect,
+        now: u64,
+        win32_pointer_left: bool,
+    ) -> bool {
+        let suppressed = self.hover_path_suppressed(ctx);
+        let (inside, clear_left) = ctx.input(|input| {
+            resolve_hover_inside_image(
+                self.hwnd,
+                image_rect,
+                input.pointer.hover_pos(),
+                &input.events,
+                win32_pointer_left,
+            )
+        });
+        let inside_image = !suppressed && inside;
         self.hover_frame = self.hover_path.update(inside_image, suppressed, now);
+        clear_left
     }
 
     pub(crate) fn apply_autostart(&mut self, target: bool) {
@@ -646,6 +755,7 @@ impl FrameApp {
                         self.transition = None;
                         self.pipeline.drop_incoming();
                         self.pipeline.clear_current();
+                        self.reset_hover_path(now_ms(ctx));
                     }
                 }
                 Reply::Loaded { seq, image } => {
@@ -760,6 +870,7 @@ impl FrameApp {
         if self.core.view() == View::Empty {
             self.texture = None;
             self.pipeline.clear_current();
+            self.reset_hover_path(now_ms(ctx));
         }
     }
 }

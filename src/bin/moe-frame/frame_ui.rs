@@ -451,9 +451,7 @@ impl eframe::App for FrameApp {
                     .set_text(if state.1 { "暂停" } else { "播放" });
             }
         }
-        if self.texture.is_none() || !matches!(self.core.view(), View::Showing(_)) {
-            self.hover_frame = self.hover_path.update(false, true, now);
-        }
+        self.sync_hover_path_suppression(&ctx, now);
         // 原生缩放期间 egui 不一定收到松手事件，短间隔低频确认手势结束。
         if resizing || self.native_gesture == Some(NativeGesture::Resize) {
             ctx.request_repaint_after(Duration::from_millis(50));
