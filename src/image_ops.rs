@@ -457,6 +457,44 @@ pub fn format_move_target_labels(targets: &[MoveTargetRef<'_>]) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPathRoot {
+    DriveRooted(char),
+    DriveRelative(char),
+    Unc { server: String, share: String },
+    UncIncomplete(Option<String>),
+    RootedNoDrive,
+    Relative,
+}
+
+impl WindowsPathRoot {
+    pub(crate) fn same_ignore_case(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DriveRooted(a), Self::DriveRooted(b))
+            | (Self::DriveRelative(a), Self::DriveRelative(b)) => a.eq_ignore_ascii_case(b),
+            (
+                Self::Unc {
+                    server: s1,
+                    share: h1,
+                },
+                Self::Unc {
+                    server: s2,
+                    share: h2,
+                },
+            ) => s1.to_lowercase() == s2.to_lowercase() && h1.to_lowercase() == h2.to_lowercase(),
+            (Self::RootedNoDrive, Self::RootedNoDrive) | (Self::Relative, Self::Relative) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedWindowsPath {
+    pub(crate) root: WindowsPathRoot,
+    pub(crate) segments: Vec<String>,
+    pub(crate) trimmed_raw: String,
+}
+
 fn is_drive_rooted(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
 }
@@ -483,8 +521,8 @@ fn strip_windows_verbatim_prefix(replaced: &str) -> String {
     replaced.to_owned()
 }
 
-fn resolve_segments<'a>(segments: impl Iterator<Item = &'a str>, min_keep: usize) -> Vec<&'a str> {
-    let mut stack: Vec<&'a str> = Vec::new();
+fn resolve_segments<'a>(segments: impl Iterator<Item = &'a str>, min_keep: usize) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::new();
     for seg in segments {
         if seg.is_empty() || seg == "." {
             continue;
@@ -494,13 +532,18 @@ fn resolve_segments<'a>(segments: impl Iterator<Item = &'a str>, min_keep: usize
                 stack.pop();
             }
         } else {
-            stack.push(seg);
+            stack.push(seg.to_owned());
         }
     }
     stack
 }
 
-fn normalize_windows_path_key(trimmed: &str) -> String {
+/// 按 Windows 路径规则解析路径根、规范化路径段（保留各段原始大小写）与去空白原串。
+pub(crate) fn parse_windows_path(raw: &str) -> Option<ParsedWindowsPath> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let replaced = trimmed.replace('/', "\\");
     let cleaned = strip_windows_verbatim_prefix(&replaced);
     let bytes = cleaned.as_bytes();
@@ -508,26 +551,90 @@ fn normalize_windows_path_key(trimmed: &str) -> String {
     if let Some(unc_rest) = cleaned.strip_prefix("\\\\") {
         // UNC 路径：前两段为 server 与 share，不能被 `..` 弹出。
         let segs = resolve_segments(unc_rest.split('\\'), 2);
-        return format!("\\\\{}", segs.join("\\")).to_lowercase();
+        let mut iter = segs.into_iter();
+        return match (iter.next(), iter.next()) {
+            (Some(server), Some(share)) => Some(ParsedWindowsPath {
+                root: WindowsPathRoot::Unc { server, share },
+                segments: iter.collect(),
+                trimmed_raw: trimmed.to_owned(),
+            }),
+            (first, None) => Some(ParsedWindowsPath {
+                root: WindowsPathRoot::UncIncomplete(first),
+                segments: Vec::new(),
+                trimmed_raw: trimmed.to_owned(),
+            }),
+            (None, Some(_)) => unreachable!(),
+        };
     }
 
     if is_drive_rooted(bytes) {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let drive = bytes[0] as char;
         let segs = resolve_segments(cleaned[3..].split('\\'), 0);
-        if segs.is_empty() {
-            return format!("{drive}:\\");
-        }
-        return format!("{drive}:\\{}", segs.join("\\")).to_lowercase();
+        return Some(ParsedWindowsPath {
+            root: WindowsPathRoot::DriveRooted(drive),
+            segments: segs,
+            trimmed_raw: trimmed.to_owned(),
+        });
     }
 
     if is_drive_prefixed(bytes) {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let drive = bytes[0] as char;
         let segs = resolve_segments(cleaned[2..].split('\\'), 0);
-        return format!("{drive}:{}", segs.join("\\")).to_lowercase();
+        return Some(ParsedWindowsPath {
+            root: WindowsPathRoot::DriveRelative(drive),
+            segments: segs,
+            trimmed_raw: trimmed.to_owned(),
+        });
+    }
+
+    if let Some(rest) = cleaned.strip_prefix('\\') {
+        let segs = resolve_segments(rest.split('\\'), 0);
+        return Some(ParsedWindowsPath {
+            root: WindowsPathRoot::RootedNoDrive,
+            segments: segs,
+            trimmed_raw: trimmed.to_owned(),
+        });
     }
 
     let segs = resolve_segments(cleaned.split('\\'), 0);
-    segs.join("\\").to_lowercase()
+    Some(ParsedWindowsPath {
+        root: WindowsPathRoot::Relative,
+        segments: segs,
+        trimmed_raw: trimmed.to_owned(),
+    })
+}
+
+fn normalize_windows_path_key(trimmed: &str) -> String {
+    let Some(parsed) = parse_windows_path(trimmed) else {
+        return String::new();
+    };
+    match parsed.root {
+        WindowsPathRoot::Unc { server, share } => {
+            if parsed.segments.is_empty() {
+                format!("\\\\{server}\\{share}").to_lowercase()
+            } else {
+                format!("\\\\{server}\\{share}\\{}", parsed.segments.join("\\")).to_lowercase()
+            }
+        }
+        WindowsPathRoot::UncIncomplete(server) => server
+            .map_or_else(|| "\\\\".to_owned(), |s| format!("\\\\{s}"))
+            .to_lowercase(),
+        WindowsPathRoot::DriveRooted(drive) => {
+            let drive = drive.to_ascii_lowercase();
+            if parsed.segments.is_empty() {
+                format!("{drive}:\\")
+            } else {
+                format!("{drive}:\\{}", parsed.segments.join("\\")).to_lowercase()
+            }
+        }
+        WindowsPathRoot::DriveRelative(drive) => {
+            let drive = drive.to_ascii_lowercase();
+            format!("{drive}:{}", parsed.segments.join("\\")).to_lowercase()
+        }
+        WindowsPathRoot::RootedNoDrive | WindowsPathRoot::Relative => {
+            parsed.segments.join("\\").to_lowercase()
+        }
+    }
 }
 
 fn normalize_unix_path_key(trimmed: &str) -> String {
@@ -544,6 +651,21 @@ fn normalize_unix_path_key(trimmed: &str) -> String {
     }
 }
 
+fn leaf_and_parent(
+    segments: &[String],
+    root_parent: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let Some(leaf) = segments.last().cloned() else {
+        return (None, None);
+    };
+    let parent = if segments.len() >= 2 {
+        Some(segments[segments.len() - 2].clone())
+    } else {
+        root_parent
+    };
+    (Some(leaf), parent)
+}
+
 /// 提取路径的末尾文件夹名与上一级目录名（保留原始大小写）；
 /// 根目录或无有效文件夹名时返回 `(None, None, fallback)`。
 fn extract_folder_leaf_and_parent(raw: &str) -> (Option<String>, Option<String>, String) {
@@ -554,62 +676,50 @@ fn extract_folder_leaf_and_parent(raw: &str) -> (Option<String>, Option<String>,
 
     let is_win = cfg!(windows) || is_windows_style_path(trimmed);
     if is_win {
-        let replaced = trimmed.replace('/', "\\");
-        let cleaned = strip_windows_verbatim_prefix(&replaced);
-        let bytes = cleaned.as_bytes();
-
-        if let Some(unc_rest) = cleaned.strip_prefix("\\\\") {
-            let segs = resolve_segments(unc_rest.split('\\'), 2);
-            let fallback = format!("\\\\{}", segs.join("\\"));
-            if segs.len() <= 2 {
-                // UNC 根目录（\\server\share）无下级文件夹，回退完整路径。
-                return (None, None, fallback);
+        let Some(parsed) = parse_windows_path(trimmed) else {
+            return (None, None, String::new());
+        };
+        return match parsed.root {
+            WindowsPathRoot::Unc { server, share } => {
+                if parsed.segments.is_empty() {
+                    // UNC 根目录（\\server\share）无下级文件夹，回退完整路径。
+                    return (None, None, format!("\\\\{server}\\{share}"));
+                }
+                let fallback = format!("\\\\{server}\\{share}\\{}", parsed.segments.join("\\"));
+                let (leaf, parent) = leaf_and_parent(&parsed.segments, Some(share));
+                (leaf, parent, fallback)
             }
-            let leaf = segs[segs.len() - 1].to_owned();
-            let parent = Some(segs[segs.len() - 2].to_owned());
-            return (Some(leaf), parent, fallback);
-        }
-
-        if is_drive_rooted(bytes) {
-            let drive = &cleaned[..2];
-            let segs = resolve_segments(cleaned[3..].split('\\'), 0);
-            if segs.is_empty() {
-                return (None, None, format!("{drive}\\"));
+            WindowsPathRoot::UncIncomplete(server) => {
+                let fallback = server.map_or_else(|| "\\\\".to_owned(), |s| format!("\\\\{s}"));
+                (None, None, fallback)
             }
-            let fallback = format!("{drive}\\{}", segs.join("\\"));
-            let leaf = segs[segs.len() - 1].to_owned();
-            let parent = if segs.len() >= 2 {
-                Some(segs[segs.len() - 2].to_owned())
-            } else {
-                Some(drive.to_owned())
-            };
-            return (Some(leaf), parent, fallback);
-        }
-
-        if is_drive_prefixed(bytes) {
-            let drive = &cleaned[..2];
-            let segs = resolve_segments(cleaned[2..].split('\\'), 0);
-            if segs.is_empty() {
-                return (None, None, drive.to_owned());
+            WindowsPathRoot::DriveRooted(drive) => {
+                let drive = format!("{drive}:");
+                if parsed.segments.is_empty() {
+                    return (None, None, format!("{drive}\\"));
+                }
+                let fallback = format!("{drive}\\{}", parsed.segments.join("\\"));
+                let (leaf, parent) = leaf_and_parent(&parsed.segments, Some(drive));
+                (leaf, parent, fallback)
             }
-            let fallback = format!("{drive}{}", segs.join("\\"));
-            let leaf = segs[segs.len() - 1].to_owned();
-            let parent = if segs.len() >= 2 {
-                Some(segs[segs.len() - 2].to_owned())
-            } else {
-                Some(drive.to_owned())
-            };
-            return (Some(leaf), parent, fallback);
-        }
-
-        let segs = resolve_segments(cleaned.split('\\'), 0);
-        if segs.is_empty() {
-            return (None, None, trimmed.to_owned());
-        }
-        let fallback = segs.join("\\");
-        let leaf = segs[segs.len() - 1].to_owned();
-        let parent = (segs.len() >= 2).then(|| segs[segs.len() - 2].to_owned());
-        return (Some(leaf), parent, fallback);
+            WindowsPathRoot::DriveRelative(drive) => {
+                let drive = format!("{drive}:");
+                if parsed.segments.is_empty() {
+                    return (None, None, drive);
+                }
+                let fallback = format!("{drive}{}", parsed.segments.join("\\"));
+                let (leaf, parent) = leaf_and_parent(&parsed.segments, Some(drive));
+                (leaf, parent, fallback)
+            }
+            WindowsPathRoot::RootedNoDrive | WindowsPathRoot::Relative => {
+                if parsed.segments.is_empty() {
+                    return (None, None, parsed.trimmed_raw);
+                }
+                let fallback = parsed.segments.join("\\");
+                let (leaf, parent) = leaf_and_parent(&parsed.segments, None);
+                (leaf, parent, fallback)
+            }
+        };
     }
 
     let absolute = trimmed.starts_with('/');
@@ -630,13 +740,6 @@ fn extract_folder_leaf_and_parent(raw: &str) -> (Option<String>, Option<String>,
     } else {
         segs.join("/")
     };
-    let leaf = segs[segs.len() - 1].to_owned();
-    let parent = if segs.len() >= 2 {
-        Some(segs[segs.len() - 2].to_owned())
-    } else if absolute {
-        Some("/".to_owned())
-    } else {
-        None
-    };
-    (Some(leaf), parent, fallback)
+    let (leaf, parent) = leaf_and_parent(&segs, absolute.then(|| "/".to_owned()));
+    (leaf, parent, fallback)
 }

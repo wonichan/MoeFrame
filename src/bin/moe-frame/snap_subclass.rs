@@ -62,8 +62,10 @@ use moe_frame::snap_group::{
 use moe_frame::window_geom::MIN_WINDOW_SIDE;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    UI::Controls::WM_MOUSELEAVE,
     UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE,
+        GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+        TRACKMOUSEEVENT, VK_ESCAPE,
     },
     UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
     UI::WindowsAndMessaging::{
@@ -99,6 +101,86 @@ static MODAL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 轻量唤醒消息收到时用于立即触发一帧重绘的 egui 上下文（ADR-0006）。
 static WAKEUP_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+/// Win32 鼠标进出与 `TME_LEAVE` 追踪统一状态（UI 线程单锁保护，避免多原子分裂）。
+static HOVER_TRACK_STATE: Mutex<Win32MouseLeaveState> = Mutex::new(Win32MouseLeaveState::new());
+
+/// `WM_MOUSEMOVE` 后需要宿主薄壳执行的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MouseMoveAction {
+    pub(crate) arm_tme_leave: bool,
+    pub(crate) wake_ui: bool,
+}
+
+/// Win32 鼠标进出与 `TME_LEAVE` 追踪的纯状态机（由 `HOVER_TRACK_STATE` 统一持有）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Win32MouseLeaveState {
+    pub(crate) armed: bool,
+    pub(crate) pointer_in_window: bool,
+    pub(crate) pointer_left: bool,
+}
+
+impl Win32MouseLeaveState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            armed: false,
+            pointer_in_window: false,
+            pointer_left: false,
+        }
+    }
+
+    /// 处理 `WM_MOUSEMOVE`：更新窗内/离开状态并返回需要执行的动作。
+    pub(crate) fn begin_mouse_move(&mut self) -> MouseMoveAction {
+        let action = MouseMoveAction {
+            arm_tme_leave: !self.armed,
+            wake_ui: !self.pointer_in_window || self.pointer_left,
+        };
+        self.pointer_in_window = true;
+        self.pointer_left = false;
+        action
+    }
+
+    pub(crate) fn set_armed(&mut self, armed: bool) {
+        self.armed = armed;
+    }
+
+    /// 处理 `WM_MOUSELEAVE`：解除追踪武装、清除窗内标记并置位离开事实。
+    pub(crate) fn on_mouse_leave(&mut self) -> bool {
+        self.armed = false;
+        self.pointer_in_window = false;
+        self.pointer_left = true;
+        true
+    }
+
+    /// 相框隐藏到托盘时同步复位追踪标记并置位离开态，防止重显时沿用旧悬停坐标。
+    pub(crate) fn on_hide(&mut self) {
+        self.armed = false;
+        self.pointer_in_window = false;
+        self.pointer_left = true;
+    }
+
+    /// 拖动/缩放模态环结束（`WM_EXITSIZEMOVE`）时解除武装，以便下次移动重新注册 `TME_LEAVE`。
+    pub(crate) fn on_drag_end(&mut self) {
+        self.armed = false;
+    }
+
+    /// 卸载子类化时复位全部追踪状态。
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
+pub(crate) fn pointer_left() -> bool {
+    HOVER_TRACK_STATE
+        .lock()
+        .is_ok_and(|state| state.pointer_left)
+}
+
+pub(crate) fn mark_pointer_left_on_hide() {
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.on_hide();
+    }
+}
 
 /// 自研模态拖动/缩放正常完成后的结算事实（贴边停靠专题工单 03）：
 /// 仅在非取消正常松手 / 丢失捕获时记录，供宿主在下一帧消费并做
@@ -204,6 +286,9 @@ pub(crate) fn uninstall(hwnd: isize) {
     if let Ok(mut session) = DRAG_SESSION.lock() {
         *session = None;
     }
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.reset();
+    }
 }
 
 /// 子类化窗口过程：WM_ENTERSIZEMOVE / WM_MOVING / WM_EXITSIZEMOVE
@@ -220,11 +305,7 @@ unsafe extern "system" fn snap_subclass_proc(
 ) -> LRESULT {
     let wakeup_msg = snap_enum::edge_dock_wakeup_message();
     if wakeup_msg != 0 && msg == wakeup_msg {
-        if let Ok(guard) = WAKEUP_CTX.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
-            }
-        }
+        request_wakeup_repaint();
         return 0;
     }
     if msg == WM_NCLBUTTONDOWN {
@@ -235,6 +316,12 @@ unsafe extern "system" fn snap_subclass_proc(
     }
     if msg == WM_STYLECHANGED {
         handle_style_changed(hwnd, wparam, lparam);
+    }
+    if msg == WM_MOUSEMOVE && !MODAL_DRAG_ACTIVE.load(Ordering::Relaxed) {
+        handle_mouse_move(hwnd);
+    }
+    if msg == WM_MOUSELEAVE {
+        handle_mouse_leave();
     }
     if SNAP_ENABLED.load(Ordering::Relaxed) {
         match msg {
@@ -268,6 +355,55 @@ fn end_drag_session() {
         *session = None;
     }
     SOLO_DRAG.store(false, Ordering::Relaxed);
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.on_drag_end();
+    }
+}
+
+fn request_wakeup_repaint() {
+    if let Ok(guard) = WAKEUP_CTX.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn arm_mouse_leave_tracking(hwnd: HWND) -> bool {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: hwnd 是本进程相框窗口；tme 在栈上按结构体尺寸初始化后同步传入 TrackMouseEvent。
+    unsafe { TrackMouseEvent(&mut tme) != 0 }
+}
+
+fn handle_mouse_move(hwnd: HWND) {
+    let action = {
+        let Ok(mut state) = HOVER_TRACK_STATE.lock() else {
+            return;
+        };
+        state.begin_mouse_move()
+    };
+    if action.arm_tme_leave {
+        let armed = arm_mouse_leave_tracking(hwnd);
+        if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+            state.set_armed(armed);
+        }
+    }
+    if action.wake_ui {
+        request_wakeup_repaint();
+    }
+}
+
+fn handle_mouse_leave() {
+    let wake_ui = HOVER_TRACK_STATE
+        .lock()
+        .is_ok_and(|mut state| state.on_mouse_leave());
+    if wake_ui {
+        request_wakeup_repaint();
+    }
 }
 
 /// WM_STYLECHANGED 样式自愈（窗口投影工单 03）：wParam 指明
@@ -728,11 +864,7 @@ fn modal_drag_loop(hwnd: HWND, hit: DragHit) {
                 final_rect,
                 source_monitor,
             });
-            if let Ok(guard) = WAKEUP_CTX.lock() {
-                if let Some(ctx) = guard.as_ref() {
-                    ctx.request_repaint();
-                }
-            }
+            request_wakeup_repaint();
         }
         ReleaseCapture();
     }
@@ -805,5 +937,90 @@ fn move_carry_by(carry: &[u64], delta: [f32; 2]) {
             }
         }
         let _ = EndDeferWindowPos(hdwp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MouseMoveAction, Win32MouseLeaveState};
+
+    #[test]
+    fn win32_mouse_leave_state_arms_wakes_on_enter_and_clears_on_leave_and_hide() {
+        let mut state = Win32MouseLeaveState::new();
+        assert!(!state.armed);
+        assert!(!state.pointer_in_window);
+        assert!(!state.pointer_left);
+
+        // 首次移入窗口：需要注册 TrackMouseEvent(TME_LEAVE) 并唤醒失焦界面。
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
+        assert!(state.pointer_in_window);
+        assert!(!state.pointer_left);
+        state.set_armed(true);
+        assert!(state.armed);
+
+        // 窗内继续移动：已武装且未离开，不再重复注册或多余唤醒。
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: false,
+                wake_ui: false,
+            }
+        );
+        assert!(state.armed);
+        assert!(state.pointer_in_window);
+        assert!(!state.pointer_left);
+
+        // 收到 WM_MOUSELEAVE：解除武装、清窗内标记并置位离开事实，同时唤醒重绘淡出。
+        assert!(state.on_mouse_leave());
+        assert!(!state.armed);
+        assert!(!state.pointer_in_window);
+        assert!(state.pointer_left);
+
+        // 离开后再次移入：重新武装并唤醒。
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
+        state.set_armed(true);
+        assert!(state.pointer_in_window);
+        assert!(!state.pointer_left);
+
+        // 拖动/缩放结束解除武装：保留窗内/未离开态，但下次移动需重注册 TME_LEAVE。
+        state.on_drag_end();
+        assert!(!state.armed);
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: false,
+            }
+        );
+        state.set_armed(true);
+
+        // 隐藏到托盘复位：清武装与窗内标记并置离开态，防止重显残留旧悬停坐标。
+        state.on_hide();
+        assert!(!state.armed);
+        assert!(!state.pointer_in_window);
+        assert!(state.pointer_left);
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
+
+        // 卸载复位：回到全零初态。
+        state.reset();
+        assert_eq!(state, Win32MouseLeaveState::new());
     }
 }

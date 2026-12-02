@@ -110,6 +110,7 @@ MoeFrame 可以同时开多扇相框：再次运行 exe（或点托盘菜单「�
 | 再次运行 exe | 新开一扇相框（认领新实例编号；贴边停靠开启期间跳过 `+24/+24` 级联偏移并直接排入所在屏队尾） |
 | 双击 | 用系统默认程序打开当前原图 |
 | 单击、滚轮 | 不切图（避免误触） |
+| 悬停画面区域停留片刻（约 300ms） | 画面底部居中浮现当前图相对于图库根目录的路径（单行智能省略、纯只读透传，不触发悬停暂停） |
 | 托盘左键 | 显示 / 隐藏相框 |
 | 托盘右键 | 托盘菜单：显示/关闭相框、播放/暂停、上一张、下一张、设置、新建相框、退出、退出全部相框 |
 
@@ -193,6 +194,7 @@ src/instance.rs、snap.rs、snap_follow.rs、snap_group.rs、edge_dock.rs
                                 实例编号认领、窗口吸附判定/求解、锚边变尺寸与吸附组方向关系/领队计划、贴边停靠 9 态状态机与物理像素多相框排布纯逻辑
 src/global_sync.rs               全局设置跨实例同步的纯判定
 src/image_ops.rs                 图片删除/移动、同名冲突、跨盘回退与常用目录展示名消歧的纯逻辑
+src/hover_path.rs                悬停相对路径计算、单行智能省略与显隐/唤醒状态机
 src/library.rs、loading.rs      图库扫描与解码
 src/display.rs、display_data.rs 显示数据与共享帧
 src/transition_ambient.rs       切换动画纯计算（fit/进度/曲线与百叶帘、墨晕、像素）
@@ -206,7 +208,7 @@ src/bin/moe-frame/              宿主分模块：app、frame_ui、settings_ui�
                                 dwm_shadow、window_probe、window_style、ui_regressions
 src/bin/window-validation/      08 验证程序与 Win32 观测
 src/bin/decode-validation/      09 解码与内存验证程序
-tests/                          输入、配置、轮播与日志的自动测试
+tests/                          输入、配置、轮播、图片整理、悬停路径与日志的自动测试
 scripts/check.sh、check.ps1     唯一检查入口（及 Windows Git Bash 包装脚本）
 docs/adr/                       已接受的架构决定
 .scratch/                       各专题规格（spec.md）与实施工单（issues/）

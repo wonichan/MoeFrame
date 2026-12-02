@@ -303,50 +303,15 @@ impl FrameApp {
         if image_rect.width() < 24.0 || image_rect.height() < 24.0 {
             return;
         }
-        let margin = 12.0_f32
-            .min(image_rect.width() * 0.08)
-            .min(image_rect.height() * 0.08);
-        let pad_x = 12.0;
-        let pad_y = 6.0;
-        let max_bg_w = (image_rect.width() - margin * 2.0).max(1.0);
-        let max_text_w = (max_bg_w - pad_x * 2.0).max(1.0);
-        let text_color = egui::Color32::from_rgb(245, 245, 245);
+        let layout = super::frame_paint::BottomCapsuleLayout::for_rect(image_rect);
+        let text_color = super::frame_paint::capsule_text_color(1.0);
         let galley = painter.layout(
             toast.text.clone(),
             egui::FontId::proportional(13.5),
             text_color,
-            max_text_w,
+            layout.max_text_w,
         );
-        let text_size = galley.size();
-        let bg_w = (text_size.x + pad_x * 2.0).min(max_bg_w);
-        let bg_h = (text_size.y + pad_y * 2.0).min((image_rect.height() - margin * 2.0).max(1.0));
-        let center_x = image_rect.center().x;
-        let bottom_y = image_rect.bottom() - margin;
-        let bg_rect = egui::Rect::from_min_max(
-            egui::pos2(center_x - bg_w * 0.5, bottom_y - bg_h),
-            egui::pos2(center_x + bg_w * 0.5, bottom_y),
-        )
-        .intersect(image_rect);
-        let clipped = painter.with_clip_rect(image_rect);
-        clipped.rect_filled(
-            bg_rect,
-            egui::CornerRadius::same(8),
-            egui::Color32::from_rgba_unmultiplied(18, 18, 22, 210),
-        );
-        clipped.rect_stroke(
-            bg_rect,
-            egui::CornerRadius::same(8),
-            egui::Stroke::new(
-                1.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-            ),
-            egui::StrokeKind::Inside,
-        );
-        let text_pos = egui::pos2(
-            bg_rect.center().x - text_size.x * 0.5,
-            bg_rect.center().y - text_size.y * 0.5,
-        );
-        clipped.galley(text_pos, galley, text_color);
+        super::frame_paint::paint_bottom_capsule(painter, image_rect, layout, galley, 1.0);
     }
 
     fn image_op_log_path(&self) -> Option<PathBuf> {
@@ -445,6 +410,7 @@ impl FrameApp {
             self.transition = None;
             self.clear_held_autoplay();
             self.pipeline.drop_incoming();
+            self.reset_hover_path(now_ms(ctx));
         }
         self.dispatch(ctx, effects);
         if became_empty {

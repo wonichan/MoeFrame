@@ -601,7 +601,132 @@ impl FrameApp {
             egui::Stroke::new(1.0, egui::Color32::from_black_alpha(INNER_EDGE_ALPHA)),
             egui::StrokeKind::Inside,
         );
-        // 底部短暂轻提示（图片整理专题工单 01/02）：严格落在画面区域内。
+        // 底部短暂轻提示（图片整理专题工单 01/02）与悬停相对路径浮层：严格落在画面区域内。
         self.paint_toast(painter, image_rect);
+        self.paint_hover_path(painter, image_rect);
     }
+
+    /// 在画面区域 `image_rect` 底部居中只读绘制悬停相对路径浮层（与底部轻提示同源视觉），
+    /// 严格裁剪在 `image_rect` 内、不注册交互控件，画面区域过小时安全跳过。
+    pub(crate) fn paint_hover_path(&self, painter: &egui::Painter, image_rect: egui::Rect) {
+        let opacity = self.hover_frame.opacity;
+        if opacity <= 0.0 || image_rect.width() < 56.0 || image_rect.height() < 36.0 {
+            return;
+        }
+        let Some(raw_rel) = self.hover_relative_path() else {
+            return;
+        };
+        let layout = BottomCapsuleLayout::for_rect(image_rect);
+        if layout.max_text_w < 24.0 {
+            return;
+        }
+        let text_color = capsule_text_color(opacity);
+        if text_color.a() == 0 {
+            return;
+        }
+        let font = egui::FontId::proportional(13.5);
+        let elided = moe_frame::hover_path::elide_path_single_line(
+            &raw_rel,
+            layout.max_text_w,
+            |candidate| {
+                painter
+                    .layout_no_wrap(candidate.to_owned(), font.clone(), text_color)
+                    .size()
+                    .x
+            },
+        );
+        if elided.is_empty() || (elided == "…" && raw_rel != "…") {
+            return;
+        }
+        let galley = painter.layout_no_wrap(elided, font, text_color);
+        let text_size = galley.size();
+        if text_size.y + layout.pad_y * 2.0 > layout.max_bg_h
+            || text_size.x > layout.max_text_w + 0.5
+        {
+            return;
+        }
+        paint_bottom_capsule(painter, image_rect, layout, galley, opacity);
+    }
+}
+
+/// 底部居中半透明深底圆角胶囊的共用排版度量（底部轻提示与悬停相对路径浮层同源）。
+#[derive(Clone, Copy)]
+pub(crate) struct BottomCapsuleLayout {
+    pub(crate) margin: f32,
+    pub(crate) pad_x: f32,
+    pub(crate) pad_y: f32,
+    pub(crate) max_bg_w: f32,
+    pub(crate) max_bg_h: f32,
+    pub(crate) max_text_w: f32,
+}
+
+impl BottomCapsuleLayout {
+    pub(crate) fn for_rect(image_rect: egui::Rect) -> Self {
+        let margin = 12.0_f32
+            .min(image_rect.width() * 0.08)
+            .min(image_rect.height() * 0.08);
+        let pad_x = 12.0;
+        let pad_y = 6.0;
+        let max_bg_w = (image_rect.width() - margin * 2.0).max(1.0);
+        let max_bg_h = (image_rect.height() - margin * 2.0).max(1.0);
+        let max_text_w = (max_bg_w - pad_x * 2.0).max(1.0);
+        Self {
+            margin,
+            pad_x,
+            pad_y,
+            max_bg_w,
+            max_bg_h,
+            max_text_w,
+        }
+    }
+}
+
+fn scale_capsule_alpha(alpha: u8, opacity: f32) -> u8 {
+    (alpha as f32 * opacity.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+pub(crate) fn capsule_text_color(opacity: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(245, 245, 245, scale_capsule_alpha(255, opacity))
+}
+
+/// 在 `image_rect` 底部居中绘制半透明深底浅字圆角胶囊，并按 `image_rect` 裁剪。
+pub(crate) fn paint_bottom_capsule(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    layout: BottomCapsuleLayout,
+    galley: std::sync::Arc<egui::Galley>,
+    opacity: f32,
+) {
+    let text_size = galley.size();
+    let bg_w = (text_size.x + layout.pad_x * 2.0).min(layout.max_bg_w);
+    let bg_h = (text_size.y + layout.pad_y * 2.0).min(layout.max_bg_h);
+    let center_x = image_rect.center().x;
+    let bottom_y = image_rect.bottom() - layout.margin;
+    let bg_rect = egui::Rect::from_min_max(
+        egui::pos2(center_x - bg_w * 0.5, bottom_y - bg_h),
+        egui::pos2(center_x + bg_w * 0.5, bottom_y),
+    )
+    .intersect(image_rect);
+    let clipped = painter.with_clip_rect(image_rect);
+    clipped.rect_filled(
+        bg_rect,
+        egui::CornerRadius::same(8),
+        egui::Color32::from_rgba_unmultiplied(18, 18, 22, scale_capsule_alpha(210, opacity)),
+    );
+    clipped.rect_stroke(
+        bg_rect,
+        egui::CornerRadius::same(8),
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, scale_capsule_alpha(42, opacity)),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = egui::pos2(
+        bg_rect.center().x - text_size.x * 0.5,
+        bg_rect.center().y - text_size.y * 0.5,
+    );
+    clipped.galley(text_pos, galley, capsule_text_color(opacity));
 }

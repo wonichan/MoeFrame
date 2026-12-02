@@ -72,6 +72,22 @@ struct PendingViewportSize {
 fn display_image_aspect(image: &DisplayImage) -> f32 {
     image.source_pixels[0] as f32 / image.source_pixels[1] as f32
 }
+
+/// 裁决指针是否位于画面区域内：真实窗口（`hwnd != 0`）下由 Win32
+/// `WM_MOUSEMOVE` / `WM_MOUSELEAVE` 按系统消息时序维护的离开标志拥有否决权，
+/// 无头测试（`hwnd == 0`）仅依赖 egui `hover_pos()`。
+pub(crate) fn resolve_hover_inside_image(
+    hwnd: isize,
+    image_rect: egui::Rect,
+    hover_pos: Option<egui::Pos2>,
+    win32_pointer_left: bool,
+) -> bool {
+    let effective_left = hwnd != 0 && win32_pointer_left;
+    !effective_left
+        && image_rect.width() > 0.0
+        && image_rect.height() > 0.0
+        && hover_pos.is_some_and(|pos| image_rect.contains(pos))
+}
 pub(crate) struct FrameApp {
     pub(crate) core: FrameCore,
     pub(crate) sync: ConfigSync,
@@ -189,6 +205,11 @@ pub(crate) struct FrameApp {
     /// window_probe，宿主在首次失焦与外观模式切换两点位记一
     /// 行 [window-probe]；与 level_guard 同口径，会话级、不落盘。
     pub(crate) window_probe: moe_frame::window_probe::WindowProbe,
+    /// 悬停相对路径浮层时序状态机与最近一帧的输出快照。
+    pub(crate) hover_path: moe_frame::hover_path::HoverRevealState,
+    pub(crate) hover_frame: moe_frame::hover_path::HoverFrame,
+    #[cfg(test)]
+    pub(crate) test_open_image_sink: Option<Vec<PathBuf>>,
     pub(crate) debug_last_inner: Option<[f32; 2]>,
 }
 impl FrameApp {
@@ -222,14 +243,15 @@ impl FrameApp {
                     let _ = self.command_tx.send(Command::Scan { folder });
                 }
                 Effect::StartTransition {
+                    to,
                     animation,
                     direction,
                     duration_ms,
                     ..
                 } => {
-                    // 不再秒回完成：宿主持转场状态按墙钟绘制，到期
+                    // 不再秒回完成：宿主持切换动画状态按墙钟绘制，到期
                     // 由 advance_transition 回送（工单 02 骨架）。
-                    self.begin_transition(ctx, animation, direction, duration_ms);
+                    self.begin_transition(ctx, to, animation, direction, duration_ms);
                 }
                 Effect::Load { candidates } => {
                     // 序号与在飞口径记账归显示数据管线：回送按序号裁决，
@@ -272,6 +294,11 @@ impl FrameApp {
                     self.sync.save_resume_state(&current, &seen, &history);
                 }
                 Effect::OpenImage { path } => {
+                    #[cfg(test)]
+                    if let Some(sink) = &mut self.test_open_image_sink {
+                        sink.push(path);
+                        continue;
+                    }
                     open_image(&path);
                 }
                 Effect::RollbackFrameDrag => {
@@ -286,6 +313,10 @@ impl FrameApp {
                     }
                     self.dock.pending_resize = None;
                     super::snap_subclass::clear_completed_gesture();
+                    if self.hwnd != 0 {
+                        super::snap_subclass::mark_pointer_left_on_hide();
+                    }
+                    self.reset_hover_path(now_ms(ctx));
                 }
                 Effect::ShowFrame => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -418,6 +449,108 @@ impl FrameApp {
     pub(crate) fn custom_art_active(&self) -> bool {
         self.appearance == AppearanceMode::Custom
             && matches!(self.frame_art, FrameArtHost::Loaded { .. })
+    }
+
+    /// 根据窗口矩形与生效外观计算当前画面区域（不含框体、卡纸或自定义相框图边区）。
+    pub(crate) fn image_rect_for(
+        &self,
+        rect: egui::Rect,
+        effective: EffectiveAppearance,
+    ) -> egui::Rect {
+        let insets = match effective {
+            EffectiveAppearance::CustomArt => self.effective_insets(rect.width()),
+            _ => effective.insets(),
+        };
+        egui::Rect::from_min_max(
+            rect.min + egui::vec2(insets.left, insets.top),
+            rect.max - egui::vec2(insets.right, insets.bottom),
+        )
+    }
+
+    /// 当前有图显示（切换动画期间优先取目标新图）时返回用于悬停相对路径浮层的图片路径；
+    /// 空状态返回 None。
+    pub(crate) fn hover_image_path(&self) -> Option<PathBuf> {
+        if !matches!(self.core.view(), View::Showing(_)) {
+            return None;
+        }
+        if let Some(transition) = &self.transition {
+            if self.texture.is_some() && self.incoming.is_some() {
+                return Some(transition.target.clone());
+            }
+            return None;
+        }
+        self.texture.as_ref()?;
+        match self.core.view() {
+            View::Showing(path) => Some(path),
+            View::Empty => None,
+        }
+    }
+
+    /// 当前有图显示时返回相对于当前相框图库根目录的展示路径；空状态返回 None。
+    pub(crate) fn hover_relative_path(&self) -> Option<String> {
+        let path = self.hover_image_path()?;
+        Some(moe_frame::hover_path::relative_display_path(
+            self.core.folder().map(PathBuf::as_path),
+            &path,
+        ))
+    }
+
+    /// 立即清零并复位悬停相对路径浮层状态。
+    pub(crate) fn reset_hover_path(&mut self, now: u64) {
+        self.hover_frame = self.hover_path.update(false, true, now);
+    }
+
+    /// 判断悬停相对路径浮层当前是否应立即抑制并清零隐藏：
+    /// 无图空状态、相框隐藏、原生拖动/缩放手势、1.5 秒轻提示激活、或任一弹出菜单打开。
+    pub(crate) fn hover_path_suppressed(&self, ctx: &egui::Context) -> bool {
+        self.hover_image_path().is_none()
+            || !self.core.frame_visible()
+            || self.native_gesture.is_some()
+            || self.toast.is_some()
+            || egui::Popup::is_any_open(ctx)
+    }
+
+    /// 帧尾在右键菜单、拖动/缩放与图片文件操作之后同步抑制状态：
+    /// 若本帧绘制阶段已画出浮层但随后进入抑制态，立即清零并请求重绘消除残留。
+    pub(crate) fn sync_hover_path_suppression(&mut self, ctx: &egui::Context, now: u64) {
+        let was_painted_visible = self.hover_frame.opacity > 0.0;
+        if self.hover_path_suppressed(ctx) {
+            self.reset_hover_path(now);
+            if was_painted_visible {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 每帧根据指针是否落在画面区域内及当前抑制条件更新悬停相对路径浮层状态机。
+    pub(crate) fn update_hover_path(
+        &mut self,
+        ctx: &egui::Context,
+        image_rect: egui::Rect,
+        now: u64,
+    ) {
+        let win32_left = self.hwnd != 0 && super::snap_subclass::pointer_left();
+        self.update_hover_path_for(ctx, image_rect, now, win32_left);
+    }
+
+    pub(crate) fn update_hover_path_for(
+        &mut self,
+        ctx: &egui::Context,
+        image_rect: egui::Rect,
+        now: u64,
+        win32_pointer_left: bool,
+    ) {
+        let suppressed = self.hover_path_suppressed(ctx);
+        let inside = ctx.input(|input| {
+            resolve_hover_inside_image(
+                self.hwnd,
+                image_rect,
+                input.pointer.hover_pos(),
+                win32_pointer_left,
+            )
+        });
+        let inside_image = !suppressed && inside;
+        self.hover_frame = self.hover_path.update(inside_image, suppressed, now);
     }
 
     pub(crate) fn apply_autostart(&mut self, target: bool) {
@@ -597,6 +730,7 @@ impl FrameApp {
                         self.transition = None;
                         self.pipeline.drop_incoming();
                         self.pipeline.clear_current();
+                        self.reset_hover_path(now_ms(ctx));
                     }
                 }
                 Reply::Loaded { seq, image } => {
@@ -711,6 +845,7 @@ impl FrameApp {
         if self.core.view() == View::Empty {
             self.texture = None;
             self.pipeline.clear_current();
+            self.reset_hover_path(now_ms(ctx));
         }
     }
 }

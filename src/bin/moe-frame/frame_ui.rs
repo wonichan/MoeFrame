@@ -161,6 +161,8 @@ impl eframe::App for FrameApp {
             .frame(egui::Frame::NONE.fill(panel_fill))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
+                let image_rect = self.image_rect_for(rect, effective);
+                self.update_hover_path(ui.ctx(), image_rect, now);
                 let painter = ui.painter();
                 // 内置画框（含自定义未生效时的回退）由 frame_paint
                 // 整窗绘制：三层、阴影与空状态提示都在其内部；绘制
@@ -169,13 +171,6 @@ impl eframe::App for FrameApp {
                     self.paint_builtin_frame(painter, rect, frame);
                     return;
                 }
-                // 画面区域 = 外框减去生效内距：插画只画在这里，
-                // 画框（内置或相框图）占其余部分；内距全 0 时即整窗。
-                let insets = self.effective_insets(rect.width());
-                let image_rect = egui::Rect::from_min_max(
-                    rect.min + egui::vec2(insets.left, insets.top),
-                    rect.max - egui::vec2(insets.right, insets.bottom),
-                );
                 if self.paint_stage(painter, image_rect) {
                     // 舞台已画（当前图或转场中的新旧两图）。
                 } else if let moe_frame::frame_layout::HintPaint::Floating { outline } = plan.hint {
@@ -233,8 +228,9 @@ impl eframe::App for FrameApp {
                         }
                     }
                 }
-                // 极简与自定义相框图外观的底部短暂轻提示：严格绘制并裁剪在 image_rect 内。
+                // 极简与自定义相框图外观的底部短暂轻提示与悬停相对路径浮层：严格绘制并裁剪在 image_rect 内。
                 self.paint_toast(painter, image_rect);
+                self.paint_hover_path(painter, image_rect);
             });
         let playing = self.core.is_playing();
         let showing_path = match self.core.view() {
@@ -455,6 +451,7 @@ impl eframe::App for FrameApp {
                     .set_text(if state.1 { "暂停" } else { "播放" });
             }
         }
+        self.sync_hover_path_suppression(&ctx, now);
         // 原生缩放期间 egui 不一定收到松手事件，短间隔低频确认手势结束。
         if resizing || self.native_gesture == Some(NativeGesture::Resize) {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -464,6 +461,7 @@ impl eframe::App for FrameApp {
             self.pipeline.load_in_flight(),
             self.heal_repaint_until_ms,
             self.transition.as_ref().map(|t| t.deadline_ms()),
+            self.hover_frame.wakeup,
             self.geometry
                 .settle_deadline_secs()
                 .map(|secs| (secs.max(0.0) * 1000.0) as u64),
@@ -527,10 +525,10 @@ fn topmost_mark(hwnd: isize) -> moe_frame::level_guard::TopmostMark {
 }
 
 /// 帧尾的下一帧唤醒裁决（纯函数，回归测试钉住），优先级从高到低：
-/// 隐藏低频心跳 → 导航加载轮询 → 转场动画帧（≤16ms，截止已过为
-/// 0）→ 治愈保活 → 几何落盘结算、轻提示到期与轮播截止取更早者；
-/// 都不命中则不唤醒（None），避免空转重绘。工单 06 起本裁决不再含
-/// 任何吸附轮询间隔——轮询跟随已整段拆除，静止零重绘回到基线。
+/// 隐藏低频心跳 → 导航加载轮询 → 切换动画与悬停浮层淡入淡出帧（≤16ms，
+/// 截止已过为 0）→ 治愈保活 → 几何落盘结算、轻提示到期、悬停停留到期与轮播
+/// 截止取更早者；都不命中则不唤醒（None），避免空转重绘。工单 06 起本裁决
+/// 不再含任何吸附轮询间隔——轮询跟随已整段拆除，静止零重绘回到基线。
 // 参数即裁决的全部输入事实，逐项平铺便于回归测试逐项钉住。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_frame_delay(
@@ -538,44 +536,72 @@ pub(crate) fn next_frame_delay(
     load_in_flight: bool,
     heal_repaint_until_ms: u64,
     transition_deadline_ms: Option<u64>,
+    hover_wakeup: moe_frame::hover_path::HoverWakeup,
     geom_settle_ms: Option<u64>,
     toast_deadline_ms: Option<u64>,
     next_deadline_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<Duration> {
+    use moe_frame::hover_path::HoverWakeup;
+
     if !frame_visible {
         // 隐藏期间保持低频心跳（工单 17）：托盘事件在 ui() 里轮询，暂停且
         // 隐藏时没有轮播截止时刻可唤醒，心跳保证托盘点击/菜单及时被处理；
         // 轮播 Tick 仍按各自截止时刻在心跳帧上判定，不受影响。
-        Some(Duration::from_millis(250))
-    } else if load_in_flight {
-        Some(Duration::from_millis(50))
-    } else if let Some(deadline) = transition_deadline_ms {
-        // 转场动画（工单 02）：按墙钟连续出帧，单次等待不超过一
-        // 帧（16ms）；截止已过回 0，下一帧立即回送完成。
-        Some(Duration::from_millis(
+        return Some(Duration::from_millis(250));
+    }
+    if load_in_flight {
+        return Some(Duration::from_millis(50));
+    }
+
+    let transition_step = transition_deadline_ms
+        .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms).min(16)));
+    let hover_anim_step = match hover_wakeup {
+        HoverWakeup::AnimateUntil(deadline) => Some(Duration::from_millis(
             deadline.saturating_sub(now_ms).min(16),
-        ))
-    } else if now_ms < heal_repaint_until_ms {
+        )),
+        HoverWakeup::None | HoverWakeup::DwellUntil(_) => None,
+    };
+    if let Some(anim_step) = [transition_step, hover_anim_step]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        // 切换动画（工单 02）与悬停浮层淡入/淡出：按墙钟连续出帧，单次等待
+        // 不超过一帧（16ms）；截止已过回 0。
+        return Some(anim_step);
+    }
+
+    if now_ms < heal_repaint_until_ms {
         // 治愈保活（.scratch/blur-heal 工单 01）：当前图口径已过期、刷新
         // 在等停稳计时走完；保活出帧让它不依赖聚焦等外部唤醒。
-        Some(Duration::from_millis(50))
-    } else {
-        let rotation =
-            next_deadline_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
-        let settle =
-            geom_settle_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
-        let toast = toast_deadline_ms
-            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
-        // 几何还没停稳 0.6 秒或轻提示尚未到期：截止时刻前必须再出一帧，
-        // 否则落盘或轻提示清屏会被拖延到下一次轮播唤醒。
-        [rotation, settle, toast].into_iter().flatten().min()
+        return Some(Duration::from_millis(50));
     }
+
+    let rotation =
+        next_deadline_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
+    let settle =
+        geom_settle_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
+    let toast =
+        toast_deadline_ms.map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)));
+    let hover_dwell = match hover_wakeup {
+        HoverWakeup::DwellUntil(deadline) => {
+            Some(Duration::from_millis(deadline.saturating_sub(now_ms)))
+        }
+        HoverWakeup::None | HoverWakeup::AnimateUntil(_) => None,
+    };
+    // 几何还没停稳 0.6 秒、轻提示尚未到期或悬停正等待 300ms 停留：截止时刻前
+    // 必须再出一帧，否则落盘、轻提示清屏或悬停淡入会被拖延到下一次轮播唤醒。
+    [rotation, settle, toast, hover_dwell]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 #[cfg(test)]
 mod tests {
     use super::next_frame_delay;
+    use moe_frame::hover_path::HoverWakeup;
     use std::time::Duration;
 
     #[test]
@@ -586,6 +612,7 @@ mod tests {
                 true,
                 u64::MAX,
                 None,
+                HoverWakeup::None,
                 None,
                 Some(1_500),
                 Some(0),
@@ -598,7 +625,17 @@ mod tests {
     #[test]
     fn load_in_flight_polls_fast() {
         assert_eq!(
-            next_frame_delay(true, true, 0, None, None, None, Some(9_000), 1_000),
+            next_frame_delay(
+                true,
+                true,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                Some(9_000),
+                1_000
+            ),
             Some(Duration::from_millis(50))
         );
     }
@@ -607,17 +644,47 @@ mod tests {
     fn transition_wakes_per_frame_and_immediately_once_due() {
         // 转场进行中：距截止还远也只睡一帧（16ms），保证连续绘制。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(9_000), None, None, None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                Some(9_000),
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_000
+            ),
             Some(Duration::from_millis(16))
         );
         // 距截止 5ms：睡 5ms，到期帧不迟到。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(1_005), None, None, None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                Some(1_005),
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_000
+            ),
             Some(Duration::from_millis(5))
         );
         // 截止已过：0ms，下一帧立即回送完成（不漏发、不拖延）。
         assert_eq!(
-            next_frame_delay(true, false, 0, Some(900), None, None, None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                Some(900),
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_000
+            ),
             Some(Duration::from_millis(0))
         );
         // 转场优先于治愈保活、轻提示与轮播截止，但低于隐藏心跳与加载轮询。
@@ -627,6 +694,7 @@ mod tests {
                 false,
                 u64::MAX,
                 Some(9_000),
+                HoverWakeup::None,
                 None,
                 Some(2_000),
                 Some(60_000),
@@ -640,7 +708,17 @@ mod tests {
     fn heal_keepalive_beats_the_slide_deadline() {
         // 保活窗口内（now < 截止）：50ms 出帧，不睡到轮播截止。
         assert_eq!(
-            next_frame_delay(true, false, 3_000, None, None, None, Some(60_000), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                3_000,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                Some(60_000),
+                1_000
+            ),
             Some(Duration::from_millis(50))
         );
     }
@@ -648,12 +726,32 @@ mod tests {
     #[test]
     fn expired_heal_window_falls_back_to_the_slide_deadline() {
         assert_eq!(
-            next_frame_delay(true, false, 3_000, None, None, None, Some(60_000), 3_000),
+            next_frame_delay(
+                true,
+                false,
+                3_000,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                Some(60_000),
+                3_000
+            ),
             Some(Duration::from_millis(57_000))
         );
         // 截止已过按 0 处理，不欠账。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, Some(500), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                Some(500),
+                1_000
+            ),
             Some(Duration::from_millis(0))
         );
     }
@@ -661,7 +759,17 @@ mod tests {
     #[test]
     fn idle_without_deadline_requests_nothing() {
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_000
+            ),
             None
         );
     }
@@ -669,12 +777,32 @@ mod tests {
     fn geometry_settle_wakes_earlier_than_the_slide_deadline() {
         // 轮播还剩 10 秒，但几何 0.4 秒后结算：先出帧把位置写盘。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, Some(1_400), None, Some(11_000), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                Some(1_400),
+                None,
+                Some(11_000),
+                1_000
+            ),
             Some(Duration::from_millis(400))
         );
         // 轮播比结算更早时按轮播走。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, Some(11_000), None, Some(1_500), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                Some(11_000),
+                None,
+                Some(1_500),
+                1_000
+            ),
             Some(Duration::from_millis(500))
         );
     }
@@ -683,22 +811,62 @@ mod tests {
     fn toast_deadline_wakes_once_and_clearing_restores_idle_zero_redraw() {
         // 暂停且无其他截止时，轻提示按截止时刻安排单次唤醒。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, Some(2_500), None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                Some(2_500),
+                None,
+                1_000
+            ),
             Some(Duration::from_millis(1_500))
         );
         // 轻提示早于轮播截止时优先在轻提示到期点唤醒。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, Some(2_200), Some(30_000), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                Some(2_200),
+                Some(30_000),
+                1_000
+            ),
             Some(Duration::from_millis(1_200))
         );
         // 轻提示已过期（尚未清除）立即唤醒 0ms。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, Some(2_500), None, 2_600),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                Some(2_500),
+                None,
+                2_600
+            ),
             Some(Duration::from_millis(0))
         );
         // 轻提示清除后回到 None（静止零重绘基线）。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, None, 2_600),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                2_600
+            ),
             None
         );
     }
@@ -708,11 +876,31 @@ mod tests {
         // 工单 06：轮询跟随拆除后，唤醒裁决不再含吸附轮询间隔——
         // 无截止时不唤醒（静止零重绘基线）；有轮播截止时只按它走。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, None, 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_000
+            ),
             None
         );
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, Some(60_000), 1_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                Some(60_000),
+                1_000
+            ),
             Some(Duration::from_millis(59_000))
         );
     }
@@ -722,13 +910,157 @@ mod tests {
         // ADR-0006：贴边停靠走触发方原子重排 + 轻量唤醒消息，不向 next_frame_delay
         // 新增任何轮询间隔；暂停、可见且无到期任务时仍严格返回 None。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, None, None, None, 2_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                2_000
+            ),
             None
         );
         // 仅当存在真实几何停稳截止时按截止唤醒，结束后重回 None。
         assert_eq!(
-            next_frame_delay(true, false, 0, None, Some(2_600), None, None, 2_000),
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                Some(2_600),
+                None,
+                None,
+                2_000
+            ),
             Some(Duration::from_millis(600))
+        );
+    }
+
+    #[test]
+    fn hover_wakeup_schedules_dwell_and_animation_without_breaking_idle_zero_redraw() {
+        use moe_frame::hover_path::HoverWakeup;
+
+        // 300ms 停留等待期：预约单次精确唤醒，且与轻提示/几何结算/轮播截止取最早者。
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::DwellUntil(1_300),
+                None,
+                None,
+                None,
+                1_000,
+            ),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::DwellUntil(1_300),
+                None,
+                Some(1_150),
+                Some(5_000),
+                1_000,
+            ),
+            Some(Duration::from_millis(150))
+        );
+
+        // 淡入/淡出动画期间：短帧唤醒不超过 16ms，尾帧按实际剩余毫秒唤醒，且优先级与切换动画同量级（高于治愈保活）。
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                u64::MAX,
+                None,
+                HoverWakeup::AnimateUntil(1_450),
+                None,
+                None,
+                Some(10_000),
+                1_300,
+            ),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::AnimateUntil(1_450),
+                None,
+                None,
+                None,
+                1_445,
+            ),
+            Some(Duration::from_millis(5))
+        );
+        // 与切换动画同时存在时取更小短帧步长，仍受隐藏心跳与加载轮询压制。
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                0,
+                Some(1_307),
+                HoverWakeup::AnimateUntil(1_450),
+                None,
+                None,
+                None,
+                1_300,
+            ),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            next_frame_delay(
+                true,
+                true,
+                0,
+                None,
+                HoverWakeup::AnimateUntil(1_450),
+                None,
+                None,
+                None,
+                1_300,
+            ),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            next_frame_delay(
+                false,
+                false,
+                0,
+                None,
+                HoverWakeup::AnimateUntil(1_450),
+                None,
+                None,
+                None,
+                1_300,
+            ),
+            Some(Duration::from_millis(250))
+        );
+
+        // 稳态（全隐或全显）返回 HoverWakeup::None：无其他截止时严格返回 None（零重绘）。
+        assert_eq!(
+            next_frame_delay(
+                true,
+                false,
+                0,
+                None,
+                HoverWakeup::None,
+                None,
+                None,
+                None,
+                1_500,
+            ),
+            None
         );
     }
 }
