@@ -527,6 +527,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 frame_art_path: host_init.frame_art.clone(),
                 frame_art: FrameArtHost::NotSelected,
                 session: SettingsSession::new(),
+                hover_path: moe_frame::hover_path::HoverRevealState::new(),
+                hover_frame: moe_frame::hover_path::HoverFrame::default(),
                 debug_last_inner: None,
             };
             // 相框图启动分析（V2 相框外观专题工单 03）：按已保存

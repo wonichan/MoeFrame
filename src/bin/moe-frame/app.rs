@@ -189,6 +189,9 @@ pub(crate) struct FrameApp {
     /// window_probe，宿主在首次失焦与外观模式切换两点位记一
     /// 行 [window-probe]；与 level_guard 同口径，会话级、不落盘。
     pub(crate) window_probe: moe_frame::window_probe::WindowProbe,
+    /// 悬停相对路径浮层时序状态机与最近一帧的输出快照。
+    pub(crate) hover_path: moe_frame::hover_path::HoverRevealState,
+    pub(crate) hover_frame: moe_frame::hover_path::HoverFrame,
     pub(crate) debug_last_inner: Option<[f32; 2]>,
 }
 impl FrameApp {
@@ -418,6 +421,52 @@ impl FrameApp {
     pub(crate) fn custom_art_active(&self) -> bool {
         self.appearance == AppearanceMode::Custom
             && matches!(self.frame_art, FrameArtHost::Loaded { .. })
+    }
+
+    /// 根据外框矩形与生效外观计算当前画面区域（不含框体、卡纸或自定义相框图边区）。
+    pub(crate) fn image_rect_for(
+        &self,
+        rect: egui::Rect,
+        effective: EffectiveAppearance,
+    ) -> egui::Rect {
+        let insets = match effective {
+            EffectiveAppearance::CustomArt => self.effective_insets(rect.width()),
+            _ => effective.insets(),
+        };
+        egui::Rect::from_min_max(
+            rect.min + egui::vec2(insets.left, insets.top),
+            rect.max - egui::vec2(insets.right, insets.bottom),
+        )
+    }
+
+    /// 当前有图显示时返回相对于当前相框图库根目录的展示路径；空状态返回 None。
+    pub(crate) fn hover_relative_path(&self) -> Option<String> {
+        self.texture.as_ref()?;
+        match self.core.view() {
+            View::Showing(path) => Some(moe_frame::hover_path::relative_display_path(
+                self.core.folder().map(PathBuf::as_path),
+                &path,
+            )),
+            View::Empty => None,
+        }
+    }
+
+    /// 每帧根据指针是否落在画面区域内及是否有图显示更新悬停相对路径浮层状态机。
+    pub(crate) fn update_hover_path(
+        &mut self,
+        ctx: &egui::Context,
+        image_rect: egui::Rect,
+        now: u64,
+    ) {
+        let has_image = self.texture.is_some() && matches!(self.core.view(), View::Showing(_));
+        let inside_image = has_image
+            && image_rect.width() > 0.0
+            && image_rect.height() > 0.0
+            && ctx
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|pos| image_rect.contains(pos));
+        let suppressed = !has_image;
+        self.hover_frame = self.hover_path.update(inside_image, suppressed, now);
     }
 
     pub(crate) fn apply_autostart(&mut self, target: bool) {
