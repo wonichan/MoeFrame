@@ -2,139 +2,21 @@
 //!
 //! 本模块不依赖任何 GUI 与操作系统 API，供正式相框与集成测试共用。
 
+use crate::image_ops::parse_windows_path;
 use std::path::Path;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PathRoot {
-    DriveRooted(char),
-    DriveRelative(char),
-    Unc(String, String),
-    RootedNoDrive,
-    Relative,
-}
-
-#[derive(Clone, Debug)]
-struct ParsedPath {
-    root: PathRoot,
-    segments: Vec<String>,
-    raw_fallback: String,
-}
-
-fn is_drive_rooted(bytes: &[u8]) -> bool {
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
-}
-
-fn is_drive_prefixed(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn strip_windows_verbatim_prefix(replaced: &str) -> String {
-    if let Some(rest) = replaced.strip_prefix("\\\\?\\") {
-        let rest_bytes = rest.as_bytes();
-        if rest_bytes.len() >= 4
-            && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
-            && rest_bytes[3] == b'\\'
-        {
-            return format!("\\\\{}", &rest[4..]);
-        }
-        return rest.to_owned();
-    }
-    replaced.to_owned()
-}
-
-fn resolve_segments<'a>(segments: impl Iterator<Item = &'a str>, min_keep: usize) -> Vec<String> {
-    let mut stack: Vec<String> = Vec::new();
-    for seg in segments {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if stack.len() > min_keep {
-                stack.pop();
-            }
-        } else {
-            stack.push(seg.to_owned());
-        }
-    }
-    stack
-}
-
-fn parse_windows_path(path: &Path) -> Option<ParsedPath> {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let replaced = trimmed.replace('/', "\\");
-    let cleaned = strip_windows_verbatim_prefix(&replaced);
-    let bytes = cleaned.as_bytes();
-
-    if let Some(unc_rest) = cleaned.strip_prefix("\\\\") {
-        let segs = resolve_segments(unc_rest.split('\\'), 2);
-        if segs.len() >= 2 {
-            let root = PathRoot::Unc(segs[0].to_lowercase(), segs[1].to_lowercase());
-            let tail = segs[2..].to_vec();
-            return Some(ParsedPath {
-                root,
-                segments: tail,
-                raw_fallback: trimmed.to_owned(),
-            });
-        }
-        return Some(ParsedPath {
-            root: PathRoot::Relative,
-            segments: Vec::new(),
-            raw_fallback: trimmed.to_owned(),
-        });
-    }
-
-    if is_drive_rooted(bytes) {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let segs = resolve_segments(cleaned[3..].split('\\'), 0);
-        return Some(ParsedPath {
-            root: PathRoot::DriveRooted(drive),
-            segments: segs,
-            raw_fallback: trimmed.to_owned(),
-        });
-    }
-
-    if is_drive_prefixed(bytes) {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let segs = resolve_segments(cleaned[2..].split('\\'), 0);
-        return Some(ParsedPath {
-            root: PathRoot::DriveRelative(drive),
-            segments: segs,
-            raw_fallback: trimmed.to_owned(),
-        });
-    }
-
-    if let Some(rest) = cleaned.strip_prefix('\\') {
-        let segs = resolve_segments(rest.split('\\'), 0);
-        return Some(ParsedPath {
-            root: PathRoot::RootedNoDrive,
-            segments: segs,
-            raw_fallback: trimmed.to_owned(),
-        });
-    }
-
-    let segs = resolve_segments(cleaned.split('\\'), 0);
-    Some(ParsedPath {
-        root: PathRoot::Relative,
-        segments: segs,
-        raw_fallback: trimmed.to_owned(),
-    })
-}
 
 /// 计算图片相对于图库根目录的显示路径：
 /// 遵循 Windows 路径规范化口径（大小写不敏感、统一斜杠方向、兼容 `\\?\` 与 UNC 前缀、
 /// 折叠 `.` / `..` 与冗余分隔符）剥离图库根前缀，以原生 `\` 拼接剩余子目录与完整文件名；
 /// 位于图库根目录时输出纯文件名；根目录缺失或无法剥离前缀时回退纯文件名（兜底原路径文本）。
 pub fn relative_display_path(library_root: Option<&Path>, image_path: &Path) -> String {
-    let Some(image) = parse_windows_path(image_path) else {
-        return image_path.to_string_lossy().into_owned();
+    let image_raw = image_path.to_string_lossy();
+    let Some(image) = parse_windows_path(&image_raw) else {
+        return image_raw.into_owned();
     };
 
-    if let Some(root_parsed) = library_root.and_then(parse_windows_path) {
-        if image.root == root_parsed.root
+    if let Some(root_parsed) = library_root.and_then(|p| parse_windows_path(&p.to_string_lossy())) {
+        if image.root.same_ignore_case(&root_parsed.root)
             && image.segments.len() > root_parsed.segments.len()
             && root_parsed
                 .segments
@@ -146,7 +28,7 @@ pub fn relative_display_path(library_root: Option<&Path>, image_path: &Path) -> 
         }
     }
 
-    image.segments.last().cloned().unwrap_or(image.raw_fallback)
+    image.segments.last().cloned().unwrap_or(image.trimmed_raw)
 }
 
 fn split_filename_stem_ext(filename: &str) -> (&str, &str) {
@@ -158,6 +40,7 @@ fn split_filename_stem_ext(filename: &str) -> (&str, &str) {
 
 fn try_middle_elide_with_prefix<F>(
     prefix: &str,
+    stem: &str,
     stem_chars: &[char],
     ext: &str,
     max_width: f32,
@@ -166,6 +49,9 @@ fn try_middle_elide_with_prefix<F>(
 where
     F: FnMut(&str) -> f32,
 {
+    if stem_chars.len() <= 1 {
+        return None;
+    }
     if stem_chars.len() >= 3 {
         for keep in (2..stem_chars.len()).rev() {
             let head_len = keep.div_ceil(2);
@@ -178,11 +64,11 @@ where
             }
         }
     }
-    if let Some(first) = stem_chars.first() {
-        let candidate = format!("{prefix}{first}…{ext}");
-        if measure(&candidate) <= max_width {
-            return Some(candidate);
-        }
+    let candidate = format!("{prefix}{}…{ext}", stem_chars[0]);
+    if measure(&candidate) <= max_width
+        && (stem_chars.len() >= 3 || measure(&candidate) < measure(&format!("{prefix}{stem}{ext}")))
+    {
+        return Some(candidate);
     }
     None
 }
@@ -191,8 +77,9 @@ where
 /// 1. 完整路径宽度不超过 `max_width` 时原样返回；
 /// 2. 含目录层级时，保留末尾完整文件名（含扩展名）并从左侧逐级省略前置目录，
 ///    冠以 `…\`（如 `…\子目录\文件名.ext`，最窄退化至 `…\文件名.ext`）；
-/// 3. 连 `…\文件名.ext`（或根目录纯文件名）仍超宽时，仅对文件名做中间省略，
-///    保留扩展名与可见首尾字符（按 Unicode 字符边界安全切分）。
+/// 3. 连 `…\文件名.ext`（或根目录纯文件名）仍超宽时，先在带 `…\` 前缀下对文件名主名做中间省略；
+///    若仍超宽，先回退不带 `…\` 的完整纯文件名（仅当其拟合且不退化为更宽短名省略），
+///    再依次尝试无前缀中间省略、`…{ext}` 与 `head…`。
 pub fn elide_path_single_line<F>(path: &str, max_width: f32, mut measure: F) -> String
 where
     F: FnMut(&str) -> f32,
@@ -230,23 +117,21 @@ where
 
     if has_dirs {
         if let Some(found) =
-            try_middle_elide_with_prefix("…\\", &stem_chars, ext, max_width, &mut measure)
+            try_middle_elide_with_prefix("…\\", stem, &stem_chars, ext, max_width, &mut measure)
         {
             return found;
         }
+        if measure(filename) <= max_width {
+            return filename.to_owned();
+        }
     }
-    if let Some(found) = try_middle_elide_with_prefix("", &stem_chars, ext, max_width, &mut measure)
+    if let Some(found) =
+        try_middle_elide_with_prefix("", stem, &stem_chars, ext, max_width, &mut measure)
     {
         return found;
     }
 
     if !ext.is_empty() {
-        if has_dirs {
-            let candidate = format!("…\\…{ext}");
-            if measure(&candidate) <= max_width {
-                return candidate;
-            }
-        }
         let candidate = format!("…{ext}");
         if measure(&candidate) <= max_width {
             return candidate;

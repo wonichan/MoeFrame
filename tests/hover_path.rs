@@ -162,6 +162,116 @@ fn elide_path_single_line_middle_elides_long_filename_on_utf8_boundaries() {
     assert!(char_units(&tiny) <= 3.0);
 }
 
+fn narrow_ellipsis_units(s: &str) -> f32 {
+    s.chars()
+        .map(|c| match c {
+            '…' => 0.5,
+            'W' => 2.0,
+            c if c.is_ascii() => 1.0,
+            _ => 2.0,
+        })
+        .sum()
+}
+
+#[test]
+fn elide_path_single_line_avoids_inflated_short_stem_ellipsis_and_prefers_plain_filename() {
+    // 1. 单字主名含目录（2025\a.png）：从 …\a.png 干净退化到纯文件名 a.png，绝不产出更长的 a….png 或 …\….png。
+    // char_units 下："2025\a.png"=10, "…\a.png"=8, "a.png"=5, "a….png"=7, "…\….png"=9, "….png"=6。
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 8.0, char_units),
+        r"…\a.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 7.0, char_units),
+        "a.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 6.0, char_units),
+        "a.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 5.0, char_units),
+        "a.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 4.0, char_units),
+        "a.…"
+    );
+
+    // 即使在省略号极窄的字体下（'…'=0.5），单字主名也绝不变成 "a….png"（比 "a.png" 更长）。
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 6.0, narrow_ellipsis_units),
+        "a.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\a.png", 4.5, narrow_ellipsis_units),
+        "….png"
+    );
+
+    // 2. 根目录单字主名（a.png）：绝不出现 "a….png"，直接按 "…{ext}"（若更窄）→ "head…" 退化。
+    assert_eq!(elide_path_single_line("a.png", 5.0, char_units), "a.png");
+    assert_eq!(elide_path_single_line("a.png", 4.5, char_units), "a.…");
+    assert_eq!(
+        elide_path_single_line("a.png", 4.5, narrow_ellipsis_units),
+        "….png"
+    );
+    assert_eq!(
+        elide_path_single_line("a.png", 4.0, narrow_ellipsis_units),
+        "a.p…"
+    );
+    assert_eq!(
+        elide_path_single_line("a.png", 3.0, narrow_ellipsis_units),
+        "a.…"
+    );
+
+    // 3. 双字主名含目录（2025\ab.png）：
+    // - 在 '…' 比字母宽（char_units: "…\a….png"=10 > "…\ab.png"=9, "a….png"=7 > "ab.png"=6）时，
+    //   不产出更长的 "…\a….png" / "a….png"，依次经 "…\ab.png" → "ab.png" → "ab.…" 退化。
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 9.0, char_units),
+        r"…\ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 8.0, char_units),
+        "ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 7.0, char_units),
+        "ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 6.0, char_units),
+        "ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 5.0, char_units),
+        "ab.…"
+    );
+
+    // - 在省略号严格短于被省字符的字体下（narrow_ellipsis_units: '…'=0.5 < 'b'=1.0）：
+    //   "…\ab.png"=7.5, "…\a….png"=7.0, "ab.png"=6.0, "a….png"=5.5, "….png"=4.5。
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 7.5, narrow_ellipsis_units),
+        r"…\ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 7.0, narrow_ellipsis_units),
+        r"…\a….png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 6.0, narrow_ellipsis_units),
+        "ab.png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 5.5, narrow_ellipsis_units),
+        "a….png"
+    );
+    assert_eq!(
+        elide_path_single_line(r"2025\ab.png", 4.5, narrow_ellipsis_units),
+        "….png"
+    );
+}
+
 #[test]
 fn hover_state_dwells_300ms_without_reset_on_inner_move_and_cancels_cleanly_on_early_exit() {
     assert_eq!(HOVER_DWELL_MS, 300);

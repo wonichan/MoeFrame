@@ -73,44 +73,20 @@ fn display_image_aspect(image: &DisplayImage) -> f32 {
     image.source_pixels[0] as f32 / image.source_pixels[1] as f32
 }
 
-fn has_active_pointer_moved(events: &[egui::Event]) -> bool {
-    let mut moved = false;
-    for event in events {
-        match event {
-            egui::Event::PointerMoved(_) => moved = true,
-            egui::Event::PointerGone => moved = false,
-            _ => {}
-        }
-    }
-    moved
-}
-
-/// 裁决指针是否位于画面区域内，以及是否应由本帧新到达的 `Event::PointerMoved`
-/// 清除 Win32 离开标志：真实窗口（`hwnd != 0`）结合 `WM_MOUSELEAVE` 判定，
+/// 裁决指针是否位于画面区域内：真实窗口（`hwnd != 0`）下由 Win32
+/// `WM_MOUSEMOVE` / `WM_MOUSELEAVE` 按系统消息时序维护的离开标志拥有否决权，
 /// 无头测试（`hwnd == 0`）仅依赖 egui `hover_pos()`。
 pub(crate) fn resolve_hover_inside_image(
     hwnd: isize,
     image_rect: egui::Rect,
     hover_pos: Option<egui::Pos2>,
-    events: &[egui::Event],
     win32_pointer_left: bool,
-) -> (bool, bool) {
-    let mut clear_left = false;
-    let effective_left = if hwnd != 0 {
-        if has_active_pointer_moved(events) {
-            clear_left = true;
-            false
-        } else {
-            win32_pointer_left
-        }
-    } else {
-        false
-    };
-    let inside = !effective_left
+) -> bool {
+    let effective_left = hwnd != 0 && win32_pointer_left;
+    !effective_left
         && image_rect.width() > 0.0
         && image_rect.height() > 0.0
-        && hover_pos.is_some_and(|pos| image_rect.contains(pos));
-    (inside, clear_left)
+        && hover_pos.is_some_and(|pos| image_rect.contains(pos))
 }
 pub(crate) struct FrameApp {
     pub(crate) core: FrameCore,
@@ -232,6 +208,8 @@ pub(crate) struct FrameApp {
     /// 悬停相对路径浮层时序状态机与最近一帧的输出快照。
     pub(crate) hover_path: moe_frame::hover_path::HoverRevealState,
     pub(crate) hover_frame: moe_frame::hover_path::HoverFrame,
+    #[cfg(test)]
+    pub(crate) test_open_image_sink: Option<Vec<PathBuf>>,
     pub(crate) debug_last_inner: Option<[f32; 2]>,
 }
 impl FrameApp {
@@ -316,6 +294,11 @@ impl FrameApp {
                     self.sync.save_resume_state(&current, &seen, &history);
                 }
                 Effect::OpenImage { path } => {
+                    #[cfg(test)]
+                    if let Some(sink) = &mut self.test_open_image_sink {
+                        sink.push(path);
+                        continue;
+                    }
                     open_image(&path);
                 }
                 Effect::RollbackFrameDrag => {
@@ -468,7 +451,7 @@ impl FrameApp {
             && matches!(self.frame_art, FrameArtHost::Loaded { .. })
     }
 
-    /// 根据外框矩形与生效外观计算当前画面区域（不含框体、卡纸或自定义相框图边区）。
+    /// 根据窗口矩形与生效外观计算当前画面区域（不含框体、卡纸或自定义相框图边区）。
     pub(crate) fn image_rect_for(
         &self,
         rect: egui::Rect,
@@ -546,14 +529,8 @@ impl FrameApp {
         image_rect: egui::Rect,
         now: u64,
     ) {
-        let win32_left = if self.hwnd != 0 {
-            super::snap_subclass::pointer_left()
-        } else {
-            false
-        };
-        if self.update_hover_path_for(ctx, image_rect, now, win32_left) && self.hwnd != 0 {
-            super::snap_subclass::clear_pointer_left();
-        }
+        let win32_left = self.hwnd != 0 && super::snap_subclass::pointer_left();
+        self.update_hover_path_for(ctx, image_rect, now, win32_left);
     }
 
     pub(crate) fn update_hover_path_for(
@@ -562,20 +539,18 @@ impl FrameApp {
         image_rect: egui::Rect,
         now: u64,
         win32_pointer_left: bool,
-    ) -> bool {
+    ) {
         let suppressed = self.hover_path_suppressed(ctx);
-        let (inside, clear_left) = ctx.input(|input| {
+        let inside = ctx.input(|input| {
             resolve_hover_inside_image(
                 self.hwnd,
                 image_rect,
                 input.pointer.hover_pos(),
-                &input.events,
                 win32_pointer_left,
             )
         });
         let inside_image = !suppressed && inside;
         self.hover_frame = self.hover_path.update(inside_image, suppressed, now);
-        clear_left
     }
 
     pub(crate) fn apply_autostart(&mut self, target: bool) {

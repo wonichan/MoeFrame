@@ -176,6 +176,7 @@ fn test_app(test_id: &str) -> (super::FrameApp, std::path::PathBuf) {
         session: moe_frame::settings_session::SettingsSession::new(),
         hover_path: moe_frame::hover_path::HoverRevealState::new(),
         hover_frame: moe_frame::hover_path::HoverFrame::default(),
+        test_open_image_sink: Some(Vec::new()),
         debug_last_inner: None,
     };
     (app, temp)
@@ -1303,7 +1304,7 @@ fn hover_relative_path_respects_image_rect_and_clipping_in_builtin_and_custom_ap
     assert_eq!(find_painted_text_alpha(&builtin_gone, b_expected), None);
     let _ = std::fs::remove_dir_all(builtin_temp);
 
-    // 2. 自定义相框图：400x300 外框内洞 [40..360, 30..230]（拍立得式宽下边 70px）。
+    // 2. 自定义相框图：400x300 画框内洞 [40..360, 30..230]（拍立得式宽下边 70px）。
     let (mut custom_app, custom_temp) = test_app("hover-path-custom");
     let custom_ctx = Context::default();
     custom_app.appearance = moe_frame::config::AppearanceMode::Custom;
@@ -1444,14 +1445,13 @@ fn hover_relative_path_capsule_passes_through_left_drag_and_right_context_menu()
         .handle(moe_frame::app_core::Intent::PlayPauseToggled { now_ms: 0 });
     let expected = r"Fav\pass.png";
 
-    run_app_frame_at(
-        &mut app,
-        &ctx,
-        1.000,
-        vec![Event::PointerMoved(Pos2::new(200.0, 150.0))],
-    );
-    run_app_frame_at(&mut app, &ctx, 1.300, Vec::new());
-    let visible = run_app_frame_at(&mut app, &ctx, 1.450, Vec::new());
+    let hover_until_visible = |app: &mut super::FrameApp, start_secs: f64, pos: Pos2| {
+        run_app_frame_at(app, &ctx, start_secs, vec![Event::PointerMoved(pos)]);
+        run_app_frame_at(app, &ctx, start_secs + 0.300, Vec::new());
+        run_app_frame_at(app, &ctx, start_secs + 0.450, Vec::new())
+    };
+
+    let visible = hover_until_visible(&mut app, 1.000, Pos2::new(200.0, 150.0));
     assert_eq!(
         app.hover_frame.wakeup,
         moe_frame::hover_path::HoverWakeup::None
@@ -1459,15 +1459,28 @@ fn hover_relative_path_capsule_passes_through_left_drag_and_right_context_menu()
     let capsule_pos = painted_text_center(&visible, expected)
         .expect("capsule must be visible before pass-through checks");
 
-    // 1. 直接在路径胶囊落点位置左键按下：照常触发相框拖动（不被浮层拦截）。
+    // 浮层全显且光标移到胶囊位置上时，胶囊不得创建顶层拦截 Area 或占用指针。
+    let over_capsule = run_app_frame_at(
+        &mut app,
+        &ctx,
+        1.460,
+        vec![Event::PointerMoved(capsule_pos)],
+    );
+    assert_eq!(find_painted_text_alpha(&over_capsule, expected), Some(255));
+    assert!(
+        ctx.layer_id_at(capsule_pos)
+            .is_none_or(|layer| layer.order == egui::Order::Background),
+        "hover capsule must not register an overlay area over capsule_pos"
+    );
+    assert!(!ctx.egui_is_using_pointer());
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    // 1. 直接在路径胶囊落点位置左键按下并拖动：照常触发相框拖动且不误触发打开原图。
     let press_out = run_app_frame_at(
         &mut app,
         &ctx,
         1.500,
-        vec![
-            Event::PointerMoved(capsule_pos),
-            pointer_button(capsule_pos, PointerButton::Primary, true),
-        ],
+        vec![pointer_button(capsule_pos, PointerButton::Primary, true)],
     );
     assert!(
         press_out.viewport_output[&egui::ViewportId::ROOT]
@@ -1479,28 +1492,80 @@ fn hover_relative_path_capsule_passes_through_left_drag_and_right_context_menu()
         app.native_gesture,
         Some(super::NativeGesture::Move)
     ));
+    let dragged_pos = capsule_pos + Vec2::new(20.0, 0.0);
+    run_app_frame_at(
+        &mut app,
+        &ctx,
+        1.520,
+        vec![Event::PointerMoved(dragged_pos)],
+    );
     run_app_frame_at(
         &mut app,
         &ctx,
         1.550,
-        vec![pointer_button(capsule_pos, PointerButton::Primary, false)],
+        vec![pointer_button(dragged_pos, PointerButton::Primary, false)],
     );
     assert!(app.native_gesture.is_none());
+    assert_eq!(app.test_open_image_sink.as_deref(), Some(&[][..]));
 
-    // 2. 直接在路径胶囊落点位置单击右键：照常弹出相框右键菜单。
+    // 2. 再次悬停至胶囊全显，在 capsule_pos 原位单击/双击：透传至 FrameCore 并于双击窗口内触发 Effect::OpenImage。
+    let visible_again = hover_until_visible(&mut app, 2.000, capsule_pos);
+    assert_eq!(find_painted_text_alpha(&visible_again, expected), Some(255));
+    assert!(ctx
+        .layer_id_at(capsule_pos)
+        .is_none_or(|layer| layer.order == egui::Order::Background));
+
     run_app_frame_at(
         &mut app,
         &ctx,
-        1.600,
+        2.500,
+        vec![pointer_button(capsule_pos, PointerButton::Primary, true)],
+    );
+    run_app_frame_at(
+        &mut app,
+        &ctx,
+        2.530,
+        vec![pointer_button(capsule_pos, PointerButton::Primary, false)],
+    );
+    assert_eq!(app.test_open_image_sink.as_deref(), Some(&[][..]));
+
+    run_app_frame_at(
+        &mut app,
+        &ctx,
+        2.600,
+        vec![pointer_button(capsule_pos, PointerButton::Primary, true)],
+    );
+    run_app_frame_at(
+        &mut app,
+        &ctx,
+        2.630,
+        vec![pointer_button(capsule_pos, PointerButton::Primary, false)],
+    );
+    assert_eq!(
+        app.test_open_image_sink.as_deref(),
+        Some(std::slice::from_ref(&image))
+    );
+    assert!(app.native_gesture.is_none());
+
+    // 3. 再次悬停至胶囊全显，直接在路径胶囊落点位置单击右键：照常弹出相框右键菜单。
+    let visible_for_menu = hover_until_visible(&mut app, 3.200, capsule_pos);
+    assert_eq!(
+        find_painted_text_alpha(&visible_for_menu, expected),
+        Some(255)
+    );
+    run_app_frame_at(
+        &mut app,
+        &ctx,
+        3.700,
         vec![pointer_button(capsule_pos, PointerButton::Secondary, true)],
     );
     run_app_frame_at(
         &mut app,
         &ctx,
-        1.650,
+        3.750,
         vec![pointer_button(capsule_pos, PointerButton::Secondary, false)],
     );
-    let menu_out = run_app_frame_at(&mut app, &ctx, 1.700, Vec::new());
+    let menu_out = run_app_frame_at(&mut app, &ctx, 3.800, Vec::new());
     assert!(painted_text_center(&menu_out, "上一张").is_some());
     assert!(painted_text_center(&menu_out, "下一张").is_some());
     assert!(painted_text_center(&menu_out, "设置").is_some());
@@ -2030,40 +2095,34 @@ fn hover_relative_path_fades_out_to_zero_redraw_on_pointer_leave_and_supports_un
         None
     );
 
-    // 3. Win32 WM_MOUSELEAVE 离开口径（hwnd != 0）：即便 egui 仍保留旧 hover_pos，也判定离开并淡出归零。
+    // 3. Win32 WM_MOUSELEAVE 离开口径（hwnd != 0）：Win32 时序权威，
+    // 即便 egui 仍保留（或同帧带有）image_rect 内的 hover_pos，pointer_left = true 也强制判定离开并淡出归零。
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
     let inside = Pos2::new(200.0, 150.0);
-    assert_eq!(
-        super::app::resolve_hover_inside_image(1, rect, Some(inside), &[], true),
-        (false, false)
-    );
-    assert_eq!(
-        super::app::resolve_hover_inside_image(
-            1,
-            rect,
-            Some(inside),
-            &[Event::PointerMoved(inside), Event::PointerGone],
-            true
-        ),
-        (false, false)
-    );
-    assert_eq!(
-        super::app::resolve_hover_inside_image(
-            1,
-            rect,
-            Some(inside),
-            &[Event::PointerMoved(inside)],
-            true
-        ),
-        (true, true)
-    );
+    assert!(!super::app::resolve_hover_inside_image(
+        1,
+        rect,
+        Some(inside),
+        true
+    ));
+    assert!(super::app::resolve_hover_inside_image(
+        1,
+        rect,
+        Some(inside),
+        false
+    ));
+    assert!(!super::app::resolve_hover_inside_image(
+        1, rect, None, false
+    ));
     // 无头测试（hwnd == 0）只看 egui hover_pos，忽略 Win32 离开标志。
-    assert_eq!(
-        super::app::resolve_hover_inside_image(0, rect, Some(inside), &[], true),
-        (true, false)
-    );
+    assert!(super::app::resolve_hover_inside_image(
+        0,
+        rect,
+        Some(inside),
+        true
+    ));
 
-    // 真实上下文带残留 hover_pos 驱动状态机，验证 Win32 离开标志驱动淡出归零。
+    // 真实上下文带残留 hover_pos（甚至同帧带有缓冲 Event::PointerMoved）驱动状态机，验证 Win32 离开标志驱动淡出归零。
     app.hwnd = 1;
     let step = |app: &mut super::FrameApp, time_secs: f64, events: Vec<Event>, win32_left: bool| {
         let mut out = ctx.run_ui(
@@ -2075,6 +2134,14 @@ fn hover_relative_path_fades_out_to_zero_redraw_on_pointer_leave_and_supports_un
             },
             |ui| {
                 app.update_hover_path_for(ui.ctx(), rect, (time_secs * 1000.0) as u64, win32_left);
+                if win32_left {
+                    assert!(
+                        ui.ctx()
+                            .input(|input| input.pointer.hover_pos())
+                            .is_some_and(|pos| rect.contains(pos)),
+                        "precondition: egui still retains hover_pos inside image_rect"
+                    );
+                }
             },
         );
         out.textures_delta.clear();
@@ -2084,20 +2151,28 @@ fn hover_relative_path_fades_out_to_zero_redraw_on_pointer_leave_and_supports_un
     step(&mut app, 3.450, Vec::new(), false);
     assert_eq!(app.hover_frame.opacity, 1.0);
 
-    // 模拟透明边框快速划出或窗体被遮挡：egui 尚未收到 PointerGone，但 Win32 报告 pointer_left = true。
-    step(&mut app, 4.000, Vec::new(), true);
+    // 快进快出竞态：同帧既带缓冲 Event::PointerMoved(inside)（egui hover_pos 仍在 image_rect 内），
+    // 又因更新的 Win32 WM_MOUSELEAVE 置有 pointer_left = true——绝不得被缓冲 PointerMoved 覆盖，必须淡出归零。
+    step(&mut app, 4.000, vec![Event::PointerMoved(inside)], true);
     assert_eq!(app.hover_frame.opacity, 1.0);
     assert_eq!(
         app.hover_frame.wakeup,
         moe_frame::hover_path::HoverWakeup::AnimateUntil(4_120)
     );
-    step(&mut app, 4.060, Vec::new(), true);
+    step(&mut app, 4.060, vec![Event::PointerMoved(inside)], true);
     assert!(app.hover_frame.opacity > 0.4 && app.hover_frame.opacity < 0.6);
     step(&mut app, 4.120, Vec::new(), true);
     assert_eq!(app.hover_frame.opacity, 0.0);
     assert_eq!(
         app.hover_frame.wakeup,
         moe_frame::hover_path::HoverWakeup::None
+    );
+
+    // 只有后续 Win32 WM_MOUSEMOVE 清除 pointer_left 后，才会重新开始停留计时。
+    step(&mut app, 4.200, Vec::new(), false);
+    assert_eq!(
+        app.hover_frame.wakeup,
+        moe_frame::hover_path::HoverWakeup::DwellUntil(4_500)
     );
 
     let _ = std::fs::remove_dir_all(temp);

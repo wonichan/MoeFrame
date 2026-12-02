@@ -102,16 +102,17 @@ static MODAL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 轻量唤醒消息收到时用于立即触发一帧重绘的 egui 上下文（ADR-0006）。
 static WAKEUP_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
-/// 悬停离开追踪是否已向系统注册 `TrackMouseEvent(TME_LEAVE)`。
-static HOVER_TRACKING_ARMED: AtomicBool = AtomicBool::new(false);
+/// Win32 鼠标进出与 `TME_LEAVE` 追踪统一状态（UI 线程单锁保护，避免多原子分裂）。
+static HOVER_TRACK_STATE: Mutex<Win32MouseLeaveState> = Mutex::new(Win32MouseLeaveState::new());
 
-/// 光标最近一次 Win32 追踪是否仍在相框窗口客户区内。
-static POINTER_IN_WINDOW: AtomicBool = AtomicBool::new(false);
+/// `WM_MOUSEMOVE` 后需要宿主薄壳执行的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MouseMoveAction {
+    pub(crate) arm_tme_leave: bool,
+    pub(crate) wake_ui: bool,
+}
 
-/// Win32 是否已报告 `WM_MOUSELEAVE`（或隐藏复位），直到收到新的 `WM_MOUSEMOVE` 或 `Event::PointerMoved` 才解除。
-static POINTER_LEFT: AtomicBool = AtomicBool::new(false);
-
-/// Win32 鼠标进出与 `TME_LEAVE` 追踪的纯状态机（与静态原子镜像同构，供单元测试直接钉住流转）。
+/// Win32 鼠标进出与 `TME_LEAVE` 追踪的纯状态机（由 `HOVER_TRACK_STATE` 统一持有）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Win32MouseLeaveState {
     pub(crate) armed: bool,
@@ -120,13 +121,23 @@ pub(crate) struct Win32MouseLeaveState {
 }
 
 impl Win32MouseLeaveState {
-    /// 处理 `WM_MOUSEMOVE`：返回 `(need_arm_tme_leave, wake_ui)`。
-    pub(crate) fn begin_mouse_move(&mut self) -> (bool, bool) {
-        let need_arm = !self.armed;
-        let wake_ui = !self.pointer_in_window || self.pointer_left;
+    pub(crate) const fn new() -> Self {
+        Self {
+            armed: false,
+            pointer_in_window: false,
+            pointer_left: false,
+        }
+    }
+
+    /// 处理 `WM_MOUSEMOVE`：更新窗内/离开状态并返回需要执行的动作。
+    pub(crate) fn begin_mouse_move(&mut self) -> MouseMoveAction {
+        let action = MouseMoveAction {
+            arm_tme_leave: !self.armed,
+            wake_ui: !self.pointer_in_window || self.pointer_left,
+        };
         self.pointer_in_window = true;
         self.pointer_left = false;
-        (need_arm, wake_ui)
+        action
     }
 
     pub(crate) fn set_armed(&mut self, armed: bool) {
@@ -147,34 +158,28 @@ impl Win32MouseLeaveState {
         self.pointer_in_window = false;
         self.pointer_left = true;
     }
-}
 
-fn load_hover_track_state() -> Win32MouseLeaveState {
-    Win32MouseLeaveState {
-        armed: HOVER_TRACKING_ARMED.load(Ordering::Relaxed),
-        pointer_in_window: POINTER_IN_WINDOW.load(Ordering::Relaxed),
-        pointer_left: POINTER_LEFT.load(Ordering::Relaxed),
+    /// 拖动/缩放模态环结束（`WM_EXITSIZEMOVE`）时解除武装，以便下次移动重新注册 `TME_LEAVE`。
+    pub(crate) fn on_drag_end(&mut self) {
+        self.armed = false;
+    }
+
+    /// 卸载子类化时复位全部追踪状态。
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
     }
 }
 
-fn store_hover_track_state(state: Win32MouseLeaveState) {
-    HOVER_TRACKING_ARMED.store(state.armed, Ordering::Relaxed);
-    POINTER_IN_WINDOW.store(state.pointer_in_window, Ordering::Relaxed);
-    POINTER_LEFT.store(state.pointer_left, Ordering::Relaxed);
-}
-
 pub(crate) fn pointer_left() -> bool {
-    POINTER_LEFT.load(Ordering::Relaxed)
-}
-
-pub(crate) fn clear_pointer_left() {
-    POINTER_LEFT.store(false, Ordering::Relaxed);
+    HOVER_TRACK_STATE
+        .lock()
+        .is_ok_and(|state| state.pointer_left)
 }
 
 pub(crate) fn mark_pointer_left_on_hide() {
-    let mut state = load_hover_track_state();
-    state.on_hide();
-    store_hover_track_state(state);
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.on_hide();
+    }
 }
 
 /// 自研模态拖动/缩放正常完成后的结算事实（贴边停靠专题工单 03）：
@@ -281,9 +286,9 @@ pub(crate) fn uninstall(hwnd: isize) {
     if let Ok(mut session) = DRAG_SESSION.lock() {
         *session = None;
     }
-    HOVER_TRACKING_ARMED.store(false, Ordering::Relaxed);
-    POINTER_IN_WINDOW.store(false, Ordering::Relaxed);
-    POINTER_LEFT.store(false, Ordering::Relaxed);
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.reset();
+    }
 }
 
 /// 子类化窗口过程：WM_ENTERSIZEMOVE / WM_MOVING / WM_EXITSIZEMOVE
@@ -350,7 +355,9 @@ fn end_drag_session() {
         *session = None;
     }
     SOLO_DRAG.store(false, Ordering::Relaxed);
-    HOVER_TRACKING_ARMED.store(false, Ordering::Relaxed);
+    if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+        state.on_drag_end();
+    }
 }
 
 fn request_wakeup_repaint() {
@@ -373,22 +380,27 @@ fn arm_mouse_leave_tracking(hwnd: HWND) -> bool {
 }
 
 fn handle_mouse_move(hwnd: HWND) {
-    let mut state = load_hover_track_state();
-    let (need_arm, wake_ui) = state.begin_mouse_move();
-    if need_arm {
+    let action = {
+        let Ok(mut state) = HOVER_TRACK_STATE.lock() else {
+            return;
+        };
+        state.begin_mouse_move()
+    };
+    if action.arm_tme_leave {
         let armed = arm_mouse_leave_tracking(hwnd);
-        state.set_armed(armed);
+        if let Ok(mut state) = HOVER_TRACK_STATE.lock() {
+            state.set_armed(armed);
+        }
     }
-    store_hover_track_state(state);
-    if wake_ui {
+    if action.wake_ui {
         request_wakeup_repaint();
     }
 }
 
 fn handle_mouse_leave() {
-    let mut state = load_hover_track_state();
-    let wake_ui = state.on_mouse_leave();
-    store_hover_track_state(state);
+    let wake_ui = HOVER_TRACK_STATE
+        .lock()
+        .is_ok_and(|mut state| state.on_mouse_leave());
     if wake_ui {
         request_wakeup_repaint();
     }
@@ -930,24 +942,36 @@ fn move_carry_by(carry: &[u64], delta: [f32; 2]) {
 
 #[cfg(test)]
 mod tests {
-    use super::Win32MouseLeaveState;
+    use super::{MouseMoveAction, Win32MouseLeaveState};
 
     #[test]
     fn win32_mouse_leave_state_arms_wakes_on_enter_and_clears_on_leave_and_hide() {
-        let mut state = Win32MouseLeaveState::default();
+        let mut state = Win32MouseLeaveState::new();
         assert!(!state.armed);
         assert!(!state.pointer_in_window);
         assert!(!state.pointer_left);
 
         // 首次移入窗口：需要注册 TrackMouseEvent(TME_LEAVE) 并唤醒失焦界面。
-        assert_eq!(state.begin_mouse_move(), (true, true));
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
         assert!(state.pointer_in_window);
         assert!(!state.pointer_left);
         state.set_armed(true);
         assert!(state.armed);
 
         // 窗内继续移动：已武装且未离开，不再重复注册或多余唤醒。
-        assert_eq!(state.begin_mouse_move(), (false, false));
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: false,
+                wake_ui: false,
+            }
+        );
         assert!(state.armed);
         assert!(state.pointer_in_window);
         assert!(!state.pointer_left);
@@ -959,16 +983,44 @@ mod tests {
         assert!(state.pointer_left);
 
         // 离开后再次移入：重新武装并唤醒。
-        assert_eq!(state.begin_mouse_move(), (true, true));
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
         state.set_armed(true);
         assert!(state.pointer_in_window);
         assert!(!state.pointer_left);
+
+        // 拖动/缩放结束解除武装：保留窗内/未离开态，但下次移动需重注册 TME_LEAVE。
+        state.on_drag_end();
+        assert!(!state.armed);
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: false,
+            }
+        );
+        state.set_armed(true);
 
         // 隐藏到托盘复位：清武装与窗内标记并置离开态，防止重显残留旧悬停坐标。
         state.on_hide();
         assert!(!state.armed);
         assert!(!state.pointer_in_window);
         assert!(state.pointer_left);
-        assert_eq!(state.begin_mouse_move(), (true, true));
+        assert_eq!(
+            state.begin_mouse_move(),
+            MouseMoveAction {
+                arm_tme_leave: true,
+                wake_ui: true,
+            }
+        );
+
+        // 卸载复位：回到全零初态。
+        state.reset();
+        assert_eq!(state, Win32MouseLeaveState::new());
     }
 }
