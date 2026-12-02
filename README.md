@@ -127,7 +127,7 @@ MoeFrame 可以同时开多扇相框：再次运行 exe（或点托盘菜单「�
 
 ## 轮播
 
-顺序模式按自然序循环（连续数字按数值比较，其余按 Unicode 码点）；随机模式按洗牌袋
+顺序模式按自然序循环（连续数字按数值比较，其余按 Unicode 码点）；随机模式按随机播放序列
 抽完一轮再重抽，本轮内不重复。已看过的图会记进历史，回到最新图后继续未看的；
 关掉程序再打开，会恢复上次显示的图和本轮进度。
 拖住边或角缩放时，到期的自动切换等松手再执行；不会累积多次切换。
@@ -179,8 +179,10 @@ cargo build --release --bin MoeFrame --locked
 `scripts/check.sh` 是唯一检查入口，CI 跑同一套（Windows 本机若 `bash` 命中空 WSL，可用 `powershell -File scripts/check.ps1` 自动定位 Git Bash 调起 `check.sh`）：
 
 ```bash
-bash scripts/check.sh   # cargo fmt --check + clippy -D warnings + test --all-targets
+bash scripts/check.sh   # fmt + clippy -D warnings + test --all-targets + 仓库卫生/目录/条件笔记校验
 ```
+
+发布前请先跑 `powershell -File scripts/release-check.ps1`，核对版本一致、无进程占锁及实机清单状态。
 
 ## 验证工具与文档
 
@@ -188,6 +190,7 @@ bash scripts/check.sh   # cargo fmt --check + clippy -D warnings + test --all-ta
   清单见 [窗口验证清单](docs/window-validation.md)。
 - `cargo run --release --bin decode-validation -- --help`：09 的独立解码与内存验证器，共用产品解码，见 [复测手册](docs/decode-validation.md)。
 - 发布资源测量：`scripts/measure-release.ps1`，历史结果见 [发布测量记录](docs/release-measurements.md)。
+- 编码与评审标准：[CODING_STANDARDS.md](CODING_STANDARDS.md)；第三方 GUI/Win32 边界备忘：[docs/dev-notes-egui-winit.md](docs/dev-notes-egui-winit.md)。
 - 规格与实施票：[.scratch/v1-exe/spec.md](.scratch/v1-exe/spec.md)、[最终验收票](.scratch/v1-exe/issues/23-release-acceptance.md)
 - 架构决定：[docs/adr/](docs/adr/)；工程笔记：[.agents/notes/](.agents/notes/)
 
@@ -196,27 +199,35 @@ bash scripts/check.sh   # cargo fmt --check + clippy -D warnings + test --all-ta
 ```text
 src/lib.rs                      egui 输入 → 视口命令（拖动、八方向缩放、最大化守卫）
 src/app_core.rs、playlist.rs    轮播状态机与历史
-src/config.rs、config_sync.rs   配置读写与跨进程同步
+src/config/、config_sync.rs     配置读写/修复/跨进程文件锁与跨进程同步
+src/gesture.rs、autostart.rs    手势仲裁与自启路径构造纯逻辑
 src/instance.rs、snap.rs、snap_follow.rs、snap_group.rs、edge_dock.rs
                                 实例编号认领、窗口吸附判定/求解、锚边变尺寸与吸附组方向关系/领队计划、贴边停靠 9 态状态机与物理像素多相框排布纯逻辑
-src/global_sync.rs               全局设置跨实例同步的纯判定
-src/image_ops.rs                 图片删除/移动、同名冲突、跨盘回退与常用目录展示名消歧的纯逻辑
-src/hover_path.rs                悬停相对路径计算、单行智能省略与显隐/唤醒状态机
+src/global_sync.rs              全局设置跨实例同步的纯判定
+src/settings_session.rs         设置窗会话与草稿状态机
+src/image_ops.rs                图片删除/移动、同名冲突、跨盘回退与常用目录展示名消歧的纯逻辑
+src/hover_path.rs               悬停相对路径计算、单行智能省略与显隐/唤醒状态机
 src/library.rs、loading.rs      图库扫描与解码
 src/display.rs、display_data.rs 显示数据与共享帧
+src/frame_art.rs、frame_layout.rs
+                                自定义相框图寻洞/九宫格裁剪与三外观布局纯计算
 src/transition_ambient.rs       切换动画纯计算（fit/进度/曲线与百叶帘、墨晕、像素）
 src/window_geom.rs              窗口位置/尺寸与 DPI 恢复
 src/dwm_shadow.rs、level_guard.rs、modal_drag.rs、window_probe.rs、window_style.rs
                                 去除系统投影与暗带、置顶守擂、自研模态拖动/缩放与样式观测的纯逻辑
+src/decode_validation.rs        09 解码验证纯逻辑与口径计算
 src/diagnostics.rs              真实文件日志与窗口观测
 src/bin/moe-frame.rs            正式相框入口：main、日志、配置装载
-src/bin/moe-frame/              宿主分模块：app、frame_ui、settings_ui、image_actions、input、geometry、
-                                tray、texture、autostart_store、snap_enum、snap_subclass、instance_launch、
-                                dwm_shadow、window_probe、window_style、ui_regressions
+src/bin/moe-frame/              宿主分模块：app、frame_ui、frame_paint、ambient_paint、transition、
+                                settings_ui、image_actions、input、geometry、tray、texture、worker、
+                                autostart_store、snap_enum、snap_subclass、instance_launch、
+                                dwm_shadow、window_probe、window_style、ui_regressions/
 src/bin/window-validation/      08 验证程序与 Win32 观测
 src/bin/decode-validation/      09 解码与内存验证程序
 tests/                          输入、配置、轮播、图片整理、悬停路径与日志的自动测试
 scripts/check.sh、check.ps1     唯一检查入口（及 Windows Git Bash 包装脚本）
+scripts/check-repo-hygiene.py   术语避用词、目录清单同步与条件工程笔记校验
+scripts/release-check.ps1       发布前置门禁（进程锁、exe 版本比对、实机清单检查）
 docs/adr/                       已接受的架构决定
 .scratch/                       各专题规格（spec.md）与实施工单（issues/）
 .agents/notes/                  工程决定笔记

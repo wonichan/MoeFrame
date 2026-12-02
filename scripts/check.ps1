@@ -35,4 +35,11 @@ Write-Host '== cargo test --all-targets =='
 & cargo test --all-targets
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+Write-Host '== repo hygiene =='
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $pyCmd) { throw '缺少 python/python3，无法运行 scripts/check-repo-hygiene.py' }
+& $pyCmd.Source 'scripts/check-repo-hygiene.py'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host '全部检查通过'

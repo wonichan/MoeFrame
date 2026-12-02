@@ -61,7 +61,7 @@ mod transition;
 #[path = "moe-frame/tray.rs"]
 mod tray;
 #[cfg(test)]
-#[path = "moe-frame/ui_regressions.rs"]
+#[path = "moe-frame/ui_regressions/mod.rs"]
 mod ui_regressions;
 #[cfg(windows)]
 #[path = "moe-frame/window_probe.rs"]

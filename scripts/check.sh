@@ -17,4 +17,14 @@ cargo clippy --all-targets -- -D warnings
 echo "== cargo test --all-targets =="
 cargo test --all-targets
 
+echo "== repo hygiene =="
+if python -c "import sys; assert sys.version_info[0] >= 3" >/dev/null 2>&1; then
+  python scripts/check-repo-hygiene.py
+elif python3 -c "import sys; assert sys.version_info[0] >= 3" >/dev/null 2>&1; then
+  python3 scripts/check-repo-hygiene.py
+else
+  echo "缺少可用的 Python 3，无法运行 scripts/check-repo-hygiene.py" >&2
+  exit 1
+fi
+
 echo "全部检查通过"
