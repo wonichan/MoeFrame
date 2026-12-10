@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: 悬停相对路径基础闭环（纯逻辑模块 + 三外观只读胶囊 + 零重绘唤醒）
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -26,3 +26,5 @@
 - 2026-12-02 代码、文档、工程笔记、实机清单与双轴审查修复已完成（集成分支 `feature/hover-relative-path`：`e8e4e4c` 落地工单 02，`7fce3c8` 合并双轴审查修复），`Status` 置 `needs-info`（待用户在 Windows 真机按 `real-machine-check-hover-relative-path.md` 逐项勾验后转 `resolved`）：
   - **实现摘要**：`HostTransition` 保存目标新图 `target: PathBuf`；`FrameApp::hover_image_path`、`hover_path_suppressed` 与帧尾 `sync_hover_path_suppression` 打通切换动画即时更新、轻提示让位恢复与拖动/缩放/菜单/隐藏复位；`snap_subclass.rs` 以单一 `HOVER_TRACK_STATE`（`Mutex<Win32MouseLeaveState>`）与 `MouseMoveAction` 承接 `TrackMouseEvent(TME_LEAVE)` / `WM_MOUSELEAVE` / 隐藏置位，并移除 `egui::Event::PointerMoved` 反向覆盖较新 `WM_MOUSELEAVE` 的快速离窗竞态。
   - **文档与笔记**：更新 `README.md` 操作表与目录地图；产出 `real-machine-check-hover-relative-path.md`；新增并验证 `.agents/notes/implemented/feature/2026-12-02-hover-relative-path.md`，清理新增代码注释与文档中 `GLOSSARY.md` 避用词。
+
+- 2026-12-10：用户在本聊天确认本工单的实机清单已全部验完，Status 置 resolved，验证债清零。

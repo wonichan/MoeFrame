@@ -21,7 +21,7 @@ HT 码，自行跑模态环（SetCapture + 跟随光标 + SetWindowPos），并�
 
 **Blocked by:** 工单 01（已合并 PR #13，其 DWM 调用保留不动作基线）。
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -94,3 +94,5 @@ HT 码，自行跑模态环（SetCapture + 跟随光标 + SetWindowPos），并�
   针位置。验证：刮擦副本 `cargo test --all-targets` 457
   全绿（455 + 新增 2）；Windows 目标 fmt --check /
   check / clippy -D warnings 全绿。
+
+- 2026-12-10：用户在本聊天确认本工单的实机清单已全部验完，Status 置 resolved，验证债清零。

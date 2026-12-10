@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -28,3 +28,5 @@
 - 2026-12-02 代码实施与双轴审查修复已完成（集成分支 `feature/hover-relative-path`：`62f1825` 落地工单 01，`7fce3c8` 合并双轴审查修复），`Status` 置 `needs-info`（待用户在 Windows 真机按 `real-machine-check-hover-relative-path.md` 完成实机验收后转 `resolved`）：
   - **实现摘要**：共享库新增 `src/hover_path.rs`（`relative_display_path` 复用 `src/image_ops.rs` 提取的共用 `parse_windows_path` / `ParsedWindowsPath`、`elide_path_single_line`、`HoverRevealState` / `HoverWakeup` / `HoverFrame`）；宿主提取共用底部胶囊绘制 `BottomCapsuleLayout` / `paint_bottom_capsule`，在极简、内置画框与自定义相框图三条绘制路径末尾只读绘制 `paint_hover_path`，并将 `HoverWakeup` 接入 `next_frame_delay`。
   - **审查修复**：修正短主名（如 `2025\a.png`）在极窄宽度下误生成更长 `a….png` 的省略缺陷；抽取共用 Windows 路径解析消除重复代码；补充胶囊区域双击打开原图透传回归测试。
+
+- 2026-12-10：用户在本聊天确认本工单的实机清单已全部验完，Status 置 resolved，验证债清零。

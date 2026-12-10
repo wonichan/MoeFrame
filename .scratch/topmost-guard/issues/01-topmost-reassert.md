@@ -12,7 +12,7 @@ WS_EX_TOPMOST 标记是否还在，并记一行日志区分「标记被摘」与
 **Blocked by:** None（基线 main @ 417f32d，PR #11 吸附已合入；本票不改吸
 附行为，只与之共存）。
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -57,3 +57,5 @@ WS_EX_TOPMOST 标记是否还在，并记一行日志区分「标记被摘」与
   复时按 format 门实测更正，原记「一处」不准。）
 - Status 置 needs-info：待用户按实机清单新增「置顶守擂」一节实机
   验收后回填。
+
+- 2026-12-10：用户在本聊天确认本工单的实机清单已全部验完，Status 置 resolved，验证债清零。
