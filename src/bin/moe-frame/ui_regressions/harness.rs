@@ -83,9 +83,7 @@ pub(super) fn test_app(test_id: &str) -> (crate::FrameApp, std::path::PathBuf) {
         started: true,
         first_image_marked: true,
         texture: None,
-        texture_file_size: None,
         incoming: None,
-        incoming_file_size: None,
         transition: None,
         hwnd: 0,
         press_window_pos: None,
@@ -340,13 +338,33 @@ pub(super) fn seed_showing_image_via_loaded_reply(
     image_path: &std::path::Path,
     file_size_bytes: Option<u64>,
 ) {
+    seed_library_via_loaded_reply(app, ctx, folder, &[image_path], file_size_bytes);
+}
+
+pub(super) fn seed_two_image_library_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    first: &std::path::Path,
+    second: &std::path::Path,
+    first_file_size_bytes: Option<u64>,
+) {
+    seed_library_via_loaded_reply(app, ctx, folder, &[first, second], first_file_size_bytes);
+}
+
+fn seed_library_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    images: &[&std::path::Path],
+    first_file_size_bytes: Option<u64>,
+) {
     app.core.handle(moe_frame::app_core::Intent::FolderPicked(
         folder.to_path_buf(),
     ));
-    app.core
-        .handle(moe_frame::app_core::Intent::ScanCompleted(vec![
-            image_path.to_path_buf()
-        ]));
+    app.core.handle(moe_frame::app_core::Intent::ScanCompleted(
+        images.iter().map(|path| path.to_path_buf()).collect(),
+    ));
     let seq = app
         .pipeline
         .begin_load(moe_frame::loading::DisplayMode::Fit, [400, 300]);
@@ -355,7 +373,7 @@ pub(super) fn seed_showing_image_via_loaded_reply(
     reply_tx
         .send(crate::Reply::Loaded {
             seq,
-            image: Some(test_display_image(image_path, file_size_bytes)),
+            image: Some(test_display_image(images[0], first_file_size_bytes)),
         })
         .expect("reply channel open");
     app.drain_replies(ctx);
@@ -388,7 +406,10 @@ pub(super) fn seed_showing_image(
     );
     app.pipeline.promote_incoming();
     let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
-    app.texture = Some(ctx.load_texture("test-image", image, egui::TextureOptions::LINEAR));
+    app.texture = Some(crate::TextureSlot {
+        handle: ctx.load_texture("test-image", image, egui::TextureOptions::LINEAR),
+        file_size_bytes: None,
+    });
 }
 
 pub(super) fn find_painted_text_alpha(output: &egui::FullOutput, text: &str) -> Option<u8> {
@@ -473,7 +494,10 @@ pub(super) fn seed_two_image_library(
     );
     app.pipeline.promote_incoming();
     let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
-    app.texture = Some(ctx.load_texture("test-first", image, egui::TextureOptions::LINEAR));
+    app.texture = Some(crate::TextureSlot {
+        handle: ctx.load_texture("test-first", image, egui::TextureOptions::LINEAR),
+        file_size_bytes: None,
+    });
 }
 
 pub(super) fn run_unfocused_hover_frame_at(

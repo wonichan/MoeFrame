@@ -613,7 +613,11 @@ impl FrameApp {
         if opacity <= 0.0 || image_rect.width() < 56.0 || image_rect.height() < 36.0 {
             return;
         }
-        let Some((raw_rel, file_size_bytes)) = self.hover_display_info() else {
+        let Some(HoverDisplayInfo {
+            relative_path: raw_rel,
+            file_size_bytes,
+        }) = self.hover_display_info()
+        else {
             return;
         };
         let layout = BottomCapsuleLayout::for_rect(image_rect);

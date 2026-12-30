@@ -88,6 +88,21 @@ pub(crate) fn resolve_hover_inside_image(
         && image_rect.height() > 0.0
         && hover_pos.is_some_and(|pos| image_rect.contains(pos))
 }
+pub(crate) struct TextureSlot {
+    pub(crate) handle: egui::TextureHandle,
+    pub(crate) file_size_bytes: Option<u64>,
+}
+
+pub(crate) struct HoverImageTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) file_size_bytes: Option<u64>,
+}
+
+pub(crate) struct HoverDisplayInfo {
+    pub(crate) relative_path: String,
+    pub(crate) file_size_bytes: Option<u64>,
+}
+
 pub(crate) struct FrameApp {
     pub(crate) core: FrameCore,
     pub(crate) sync: ConfigSync,
@@ -98,13 +113,9 @@ pub(crate) struct FrameApp {
     pub(crate) started: bool,
     /// 首张图的纹理已上传：只用于启动耗时标记，不参与行为。
     pub(crate) first_image_marked: bool,
-    pub(crate) texture: Option<egui::TextureHandle>,
-    /// 与 `texture` 严格配对缓存的磁盘文件字节数；缺失时为 `None`。
-    pub(crate) texture_file_size: Option<u64>,
-    /// 加载完成、等待核心完成显示提交的目标纹理。
-    pub(crate) incoming: Option<egui::TextureHandle>,
-    /// 与 `incoming` 严格配对缓存的磁盘文件字节数；缺失时为 `None`。
-    pub(crate) incoming_file_size: Option<u64>,
+    pub(crate) texture: Option<TextureSlot>,
+    /// 加载完成、等待核心完成显示提交的目标纹理及对应文件字节数。
+    pub(crate) incoming: Option<TextureSlot>,
     /// 窗口尺寸未就绪时暂存自动加载的图，尚未上传或提交显示。
     pub(crate) held_autoplay: Option<HeldAutoplay>,
     /// 在飞的宿主转场（切换动画专题工单 02）：核心发出
@@ -239,7 +250,6 @@ impl FrameApp {
                     self.pipeline.invalidate();
                     // 新一轮扫描开始：作废在飞加载，画面回到核心仍在显示的源图。
                     self.incoming = None;
-                    self.incoming_file_size = None;
                     self.clear_held_autoplay();
                     self.pipeline.drop_incoming();
                     // 在飞转场随之取消（核心在 ScanCompleted 同步清
@@ -474,37 +484,40 @@ impl FrameApp {
 
     /// 当前有图显示（切换动画期间优先取目标新图）时返回用于悬停信息浮层的图片路径与文件大小；
     /// 空状态返回 None。
-    pub(crate) fn hover_image_target(&self) -> Option<(PathBuf, Option<u64>)> {
+    pub(crate) fn hover_image_target(&self) -> Option<HoverImageTarget> {
         if !matches!(self.core.view(), View::Showing(_)) {
             return None;
         }
         if let Some(transition) = &self.transition {
-            if self.texture.is_some() && self.incoming.is_some() {
-                return Some((transition.target.clone(), self.incoming_file_size));
+            if let (Some(_), Some(incoming)) = (&self.texture, &self.incoming) {
+                return Some(HoverImageTarget {
+                    path: transition.target.clone(),
+                    file_size_bytes: incoming.file_size_bytes,
+                });
             }
             return None;
         }
-        self.texture.as_ref()?;
+        let current = self.texture.as_ref()?;
         match self.core.view() {
-            View::Showing(path) => Some((path, self.texture_file_size)),
+            View::Showing(path) => Some(HoverImageTarget {
+                path,
+                file_size_bytes: current.file_size_bytes,
+            }),
             View::Empty => None,
         }
     }
 
-    /// 当前有图显示（切换动画期间优先取目标新图）时返回用于悬停信息浮层的图片路径；
-    /// 空状态返回 None。
-    pub(crate) fn hover_image_path(&self) -> Option<PathBuf> {
-        self.hover_image_target().map(|(path, _)| path)
-    }
-
     /// 当前有图显示时返回相对于当前相框图库根目录的展示路径与可选文件大小；空状态返回 None。
-    pub(crate) fn hover_display_info(&self) -> Option<(String, Option<u64>)> {
-        let (path, file_size_bytes) = self.hover_image_target()?;
-        let relative = moe_frame::hover_path::relative_display_path(
+    pub(crate) fn hover_display_info(&self) -> Option<HoverDisplayInfo> {
+        let target = self.hover_image_target()?;
+        let relative_path = moe_frame::hover_path::relative_display_path(
             self.core.folder().map(PathBuf::as_path),
-            &path,
+            &target.path,
         );
-        Some((relative, file_size_bytes))
+        Some(HoverDisplayInfo {
+            relative_path,
+            file_size_bytes: target.file_size_bytes,
+        })
     }
 
     /// 立即清零并复位悬停相对路径浮层状态。
@@ -515,7 +528,7 @@ impl FrameApp {
     /// 判断悬停相对路径浮层当前是否应立即抑制并清零隐藏：
     /// 无图空状态、相框隐藏、原生拖动/缩放手势、1.5 秒轻提示激活、或任一弹出菜单打开。
     pub(crate) fn hover_path_suppressed(&self, ctx: &egui::Context) -> bool {
-        self.hover_image_path().is_none()
+        self.hover_image_target().is_none()
             || !self.core.frame_visible()
             || self.native_gesture.is_some()
             || self.toast.is_some()
@@ -738,9 +751,7 @@ impl FrameApp {
                     // 重扫后图库为空：核心回到无图状态，画面同步清掉（工单 16）。
                     if self.core.view() == View::Empty {
                         self.texture = None;
-                        self.texture_file_size = None;
                         self.incoming = None;
-                        self.incoming_file_size = None;
                         self.transition = None;
                         self.pipeline.drop_incoming();
                         self.pipeline.clear_current();
@@ -787,7 +798,6 @@ impl FrameApp {
                                 .set_image_aspect(Some(display_image_aspect(&image)));
                             self.upload(ctx, image);
                             self.texture = self.incoming.take();
-                            self.texture_file_size = self.incoming_file_size.take();
                         }
                     }
                 }
@@ -854,13 +864,11 @@ impl FrameApp {
         // 动画已起时由 advance_transition 在完成时转正。
         if self.transition.is_none() && self.incoming.is_some() {
             self.texture = self.incoming.take();
-            self.texture_file_size = self.incoming_file_size.take();
             self.pipeline.promote_incoming();
         }
         // 导航全失败时核心保留当前图；只有回到无图状态才清纹理。
         if self.core.view() == View::Empty {
             self.texture = None;
-            self.texture_file_size = None;
             self.pipeline.clear_current();
             self.reset_hover_path(now_ms(ctx));
         }

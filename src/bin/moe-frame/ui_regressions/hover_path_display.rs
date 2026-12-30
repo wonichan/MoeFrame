@@ -415,7 +415,15 @@ fn hover_info_overlay_shows_file_size_and_falls_back_when_missing() {
     );
     run_app_frame_at(&mut app, &ctx, 1.300, Vec::new());
     let visible = run_app_frame_at(&mut app, &ctx, 1.450, Vec::new());
+    let minimal_image_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 300.0));
+    let (_, text_rect, clip_rect) = find_painted_text_shape(&visible, |t| t == expected)
+        .expect("minimal image_rect hover must paint path with size");
     assert_eq!(find_painted_text_alpha(&visible, expected), Some(255));
+    assert!(
+        minimal_image_rect.contains_rect(text_rect),
+        "text_rect={text_rect:?} not inside {minimal_image_rect:?}"
+    );
+    assert_eq!(clip_rect, minimal_image_rect);
     assert_eq!(
         app.hover_frame.wakeup,
         moe_frame::hover_path::HoverWakeup::None
@@ -446,10 +454,18 @@ fn hover_info_overlay_shows_file_size_and_falls_back_when_missing() {
     );
     run_app_frame_at(&mut no_size_app, &no_size_ctx, 1.300, Vec::new());
     let fallback_visible = run_app_frame_at(&mut no_size_app, &no_size_ctx, 1.450, Vec::new());
+    let (_, fallback_rect, fallback_clip) =
+        find_painted_text_shape(&fallback_visible, |t| t == fallback_expected)
+            .expect("minimal image_rect hover must fall back to relative path");
     assert_eq!(
         find_painted_text_alpha(&fallback_visible, fallback_expected),
         Some(255)
     );
+    assert!(
+        minimal_image_rect.contains_rect(fallback_rect),
+        "text_rect={fallback_rect:?} not inside {minimal_image_rect:?}"
+    );
+    assert_eq!(fallback_clip, minimal_image_rect);
     assert!(
         find_painted_text_shape(&fallback_visible, |t| t.contains(" · ")
             || t.contains("0 B"))
@@ -590,11 +606,22 @@ fn measure_capsule_text_width(ctx: &Context, text: &str) -> f32 {
 }
 
 fn minimal_window_width_for_max_text(max_text_w: f32) -> f32 {
-    if max_text_w + 48.0 >= 150.0 {
-        max_text_w + 48.0
-    } else {
-        (max_text_w + 24.0) / 0.84
+    let mut lo = 1.0_f32;
+    let mut hi = (max_text_w + 128.0).max(200.0);
+    for _ in 0..40 {
+        let mid = (lo + hi) * 0.5;
+        let actual = crate::frame_paint::BottomCapsuleLayout::for_rect(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(mid, 200.0),
+        ))
+        .max_text_w;
+        if actual < max_text_w {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
+    hi
 }
 
 #[test]
@@ -622,9 +649,12 @@ fn hover_info_overlay_three_tier_narrowing_and_tiny_skip_under_real_font() {
         vec![Event::PointerMoved(Pos2::new(250.0, 100.0))],
     );
     let full_w = measure_capsule_text_width(&ctx, full);
-    let mid_target_w = measure_capsule_text_width(&ctx, r"…\Artwork.png · 2.35 MB") + 2.0;
+    let dir_elided_w = measure_capsule_text_width(&ctx, r"…\Artwork.png · 2.35 MB");
+    let mid_target_w = dir_elided_w + 2.0;
+    let stem_elided_target_w = measure_capsule_text_width(&ctx, r"…\Ar…rk.png · 2.35 MB") + 1.0;
     let suffix_w = measure_capsule_text_width(&ctx, suffix);
     assert!(mid_target_w < full_w);
+    assert!(stem_elided_target_w < dir_elided_w);
 
     // 1. 宽度充足：完整显示 <相对路径> · <大小>。
     let wide = Vec2::new(minimal_window_width_for_max_text(full_w + 4.0), 200.0);
@@ -655,6 +685,40 @@ fn hover_info_overlay_three_tier_narrowing_and_tiny_skip_under_real_font() {
     assert!(
         med_rect.height() < 30.0,
         "must remain single line: {med_rect:?}"
+    );
+
+    // 2.5 更窄窗口：保留右侧 ` · 2.35 MB`，在带 `…\` 前缀下对文件名主名做中间省略。
+    let stem_narrow = Vec2::new(
+        minimal_window_width_for_max_text(stem_elided_target_w),
+        200.0,
+    );
+    let stem_out = run_app_frame_sized_at(
+        &mut app,
+        &ctx,
+        stem_narrow,
+        1.550,
+        vec![Event::PointerMoved(Pos2::new(stem_narrow.x * 0.5, 100.0))],
+    );
+    let (stem_text, stem_rect, _) = find_painted_text_shape(&stem_out, |t| t.contains(suffix))
+        .expect("stem-elided narrow window must keep size suffix and middle-elide stem");
+    assert!(stem_text.starts_with("…\\"), "got {stem_text}");
+    assert!(stem_text.ends_with(".png · 2.35 MB"), "got {stem_text}");
+    let elided_stem = stem_text
+        .strip_prefix("…\\")
+        .and_then(|s| s.strip_suffix(".png · 2.35 MB"))
+        .expect("elided stem bounded by prefix and suffix");
+    assert!(elided_stem.contains('…'), "got {stem_text}");
+    assert!(
+        elided_stem.chars().count() < "Artwork".chars().count(),
+        "stem was not strictly shortened: got {stem_text}"
+    );
+    assert!(
+        stem_rect.width() <= stem_narrow.x,
+        "overflow width: {stem_rect:?}"
+    );
+    assert!(
+        stem_rect.height() < 30.0,
+        "must remain single line: {stem_rect:?}"
     );
 
     // 3. 极窄窗：保留后缀会让左侧路径退化为纯省略号或空串，舍弃大小后缀回退纯路径省略。

@@ -407,7 +407,6 @@ impl FrameApp {
         if loading_replacement || became_empty {
             self.pipeline.invalidate();
             self.incoming = None;
-            self.incoming_file_size = None;
             self.transition = None;
             self.clear_held_autoplay();
             self.pipeline.drop_incoming();
@@ -416,9 +415,7 @@ impl FrameApp {
         self.dispatch(ctx, effects);
         if became_empty {
             self.texture = None;
-            self.texture_file_size = None;
             self.incoming = None;
-            self.incoming_file_size = None;
             self.transition = None;
             self.held_autoplay = None;
             self.pipeline.invalidate();

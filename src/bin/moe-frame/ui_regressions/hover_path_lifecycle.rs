@@ -38,7 +38,10 @@ fn hover_relative_path_switches_immediately_to_transition_target_without_resetti
     let nav_effects = app.core.handle(moe_frame::app_core::Intent::NextRequested);
     app.dispatch(&ctx, nav_effects);
     let loaded_img = egui::ColorImage::filled([1, 1], Color32::RED);
-    app.incoming = Some(ctx.load_texture("test-second", loaded_img, egui::TextureOptions::LINEAR));
+    app.incoming = Some(crate::TextureSlot {
+        handle: ctx.load_texture("test-second", loaded_img, egui::TextureOptions::LINEAR),
+        file_size_bytes: None,
+    });
     let start_effects = app.core.handle(moe_frame::app_core::Intent::LoadCompleted {
         shown: Some(second.clone()),
         now_ms: 1_500,
@@ -93,11 +96,14 @@ fn hover_relative_path_switches_immediately_to_transition_target_without_resetti
     let back_effects = app.core.handle(moe_frame::app_core::Intent::PrevRequested);
     app.dispatch(&ctx, back_effects);
     let loaded_first = egui::ColorImage::filled([1, 1], Color32::BLUE);
-    app.incoming = Some(ctx.load_texture(
-        "test-first-back",
-        loaded_first,
-        egui::TextureOptions::LINEAR,
-    ));
+    app.incoming = Some(crate::TextureSlot {
+        handle: ctx.load_texture(
+            "test-first-back",
+            loaded_first,
+            egui::TextureOptions::LINEAR,
+        ),
+        file_size_bytes: None,
+    });
     let back_start = app.core.handle(moe_frame::app_core::Intent::LoadCompleted {
         shown: Some(first.clone()),
         now_ms: 3_370,
@@ -563,26 +569,14 @@ fn hover_info_overlay_switches_path_and_size_atomically_across_transition_and_cl
     let second = folder.join("2025").join("second.png");
 
     // 经真实 Reply::Loaded 载入首图（420 KB）。
-    app.core
-        .handle(moe_frame::app_core::Intent::FolderPicked(folder.clone()));
-    app.core
-        .handle(moe_frame::app_core::Intent::ScanCompleted(vec![
-            first.clone(),
-            second.clone(),
-        ]));
-    let seq = app
-        .pipeline
-        .begin_load(moe_frame::loading::DisplayMode::Fit, [400, 300]);
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    let prev_rx = std::mem::replace(&mut app.reply_rx, reply_rx);
-    reply_tx
-        .send(crate::Reply::Loaded {
-            seq,
-            image: Some(test_display_image(&first, Some(430_080))),
-        })
-        .expect("reply channel open");
-    app.drain_replies(&ctx);
-    app.reply_rx = prev_rx;
+    seed_two_image_library_via_loaded_reply(
+        &mut app,
+        &ctx,
+        &folder,
+        &first,
+        &second,
+        Some(430_080),
+    );
 
     run_app_frame_at(
         &mut app,
@@ -630,18 +624,24 @@ fn hover_info_overlay_switches_path_and_size_atomically_across_transition_and_cl
         find_painted_text_alpha(&after, r"2025\second.png · 2.35 MB"),
         Some(255)
     );
-    assert_eq!(app.texture_file_size, Some(2_464_154));
-    assert_eq!(app.incoming_file_size, None);
 
-    // 3. Effect::Scan 取消在飞加载时同步清空 incoming_file_size。
+    // 3. Effect::Scan 取消在飞加载时，旧图与旧大小继续显示，新图大小不会出现。
     app.upload(&ctx, test_display_image(&first, Some(999_999)));
-    assert_eq!(app.incoming_file_size, Some(999_999));
     app.dispatch(
         &ctx,
         vec![moe_frame::app_core::Effect::Scan(folder.clone())],
     );
+    let after_scan = run_app_frame_at(&mut app, &ctx, 2.280, Vec::new());
+    assert_eq!(
+        find_painted_text_alpha(&after_scan, r"2025\second.png · 2.35 MB"),
+        Some(255)
+    );
+    assert!(
+        find_painted_text_shape(&after_scan, |t| t.contains("977 KB")
+            || t.contains("first.jpg"))
+        .is_none()
+    );
     assert!(app.incoming.is_none());
-    assert_eq!(app.incoming_file_size, None);
 
     // 4. 淡出至全隐稳态返回 HoverWakeup::None，无唤醒。
     run_app_frame_at(&mut app, &ctx, 2.300, vec![Event::PointerGone]);
@@ -655,12 +655,18 @@ fn hover_info_overlay_switches_path_and_size_atomically_across_transition_and_cl
         moe_frame::hover_path::HoverWakeup::None
     );
 
-    // 5. 移走最后图片进入空状态：清空双槽大小与浮层。
+    // 5. 移走最后图片进入空状态：停止绘制悬停信息浮层。
     app.apply_image_removed(&ctx, first);
     app.apply_image_removed(&ctx, second);
+    let empty_frame = run_app_frame_at(&mut app, &ctx, 2.500, Vec::new());
     assert_eq!(app.core.view(), moe_frame::app_core::View::Empty);
-    assert_eq!(app.texture_file_size, None);
-    assert_eq!(app.incoming_file_size, None);
+    assert!(
+        find_painted_text_shape(&empty_frame, |t| t.contains("second.png")
+            || t.contains("2.35 MB")
+            || t.contains("first.jpg")
+            || t.contains(" · "))
+        .is_none()
+    );
     assert_eq!(app.hover_frame.opacity, 0.0);
     assert_eq!(
         app.hover_frame.wakeup,
@@ -720,21 +726,20 @@ fn hover_info_overlay_updates_file_size_on_refresh_swap_and_clears_on_empty_scan
         find_painted_text_alpha(&swapped, r"Albums\updated.png · 420 KB"),
         None
     );
-    assert_eq!(app.texture_file_size, Some(1_572_864));
-    assert_eq!(app.incoming_file_size, None);
 
-    // 重扫返回空图库：同步清空双槽字节数与悬停浮层。
+    // 重扫返回空图库：停止绘制悬停信息浮层并回到零唤醒稳态。
     reply_tx
         .send(crate::Reply::ScanCompleted(Vec::new()))
         .expect("reply channel open");
     let empty_out = run_app_frame_sized_at(&mut app, &ctx, resized, 2.400, Vec::new());
     app.reply_rx = prev_rx;
     assert_eq!(app.core.view(), moe_frame::app_core::View::Empty);
-    assert_eq!(app.texture_file_size, None);
-    assert_eq!(app.incoming_file_size, None);
-    assert_eq!(
-        find_painted_text_alpha(&empty_out, r"Albums\updated.png · 1.50 MB"),
-        None
+    assert!(
+        find_painted_text_shape(&empty_out, |t| t.contains("updated.png")
+            || t.contains("1.50 MB")
+            || t.contains("420 KB")
+            || t.contains(" · "))
+        .is_none()
     );
     assert_eq!(
         app.hover_frame.wakeup,
