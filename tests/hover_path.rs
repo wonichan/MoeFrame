@@ -2,8 +2,9 @@
 //! 悬停停留/淡入/淡出/抑制状态机时序。
 
 use moe_frame::hover_path::{
-    elide_path_single_line, relative_display_path, HoverRevealState, HoverWakeup, HOVER_DWELL_MS,
-    HOVER_FADE_IN_MS, HOVER_FADE_OUT_MS,
+    elide_path_single_line, elide_path_with_size_single_line, format_file_size,
+    relative_display_path, HoverRevealState, HoverWakeup, HOVER_DWELL_MS, HOVER_FADE_IN_MS,
+    HOVER_FADE_OUT_MS,
 };
 use std::path::Path;
 
@@ -407,5 +408,165 @@ fn hover_state_transitions_smoothly_across_mid_fade_reversals_and_resets_on_supp
     assert_eq!(
         state.update(true, false, 1_320).wakeup,
         HoverWakeup::DwellUntil(1_620)
+    );
+}
+
+#[test]
+fn format_file_size_uses_1024_units_rounding_and_carry_up_boundaries() {
+    assert_eq!(format_file_size(0), "< 1 KB");
+    assert_eq!(format_file_size(1), "< 1 KB");
+    assert_eq!(format_file_size(1_023), "< 1 KB");
+
+    assert_eq!(format_file_size(1_024), "1 KB");
+    assert_eq!(format_file_size(1_535), "1 KB");
+    assert_eq!(format_file_size(1_536), "2 KB");
+
+    assert_eq!(format_file_size(1_048_063), "1023 KB");
+    assert_eq!(format_file_size(1_048_064), "1.00 MB");
+
+    assert_eq!(format_file_size(1_048_576), "1.00 MB");
+    assert_eq!(format_file_size(2_464_154), "2.35 MB");
+
+    assert_eq!(format_file_size(1_073_736_581), "1023.99 MB");
+    assert_eq!(format_file_size(1_073_736_582), "1.00 GB");
+
+    assert_eq!(format_file_size(1_073_741_824), "1.00 GB");
+    assert_eq!(format_file_size(1_342_177_280), "1.25 GB");
+    assert_eq!(format_file_size(u64::MAX), "17179869184.00 GB");
+}
+
+#[test]
+fn elide_path_with_size_single_line_handles_guards_and_none_fallback() {
+    assert_eq!(
+        elide_path_with_size_single_line("", Some(2_464_154), 100.0, char_units),
+        ""
+    );
+    for bad_width in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            elide_path_with_size_single_line(
+                r"2025\Summer\01.jpg",
+                Some(2_464_154),
+                bad_width,
+                char_units
+            ),
+            ""
+        );
+    }
+
+    let path = r"2025\Summer\ArtistA\01.jpg";
+    for width in [30.0, 24.0, 17.0, 9.0, 3.0] {
+        assert_eq!(
+            elide_path_with_size_single_line(path, None, width, char_units),
+            elide_path_single_line(path, width, char_units)
+        );
+    }
+}
+
+#[test]
+fn elide_path_with_size_single_line_narrows_in_three_tiers_across_root_and_cjk_paths() {
+    let mb_235 = 2_464_154; // " · 2.35 MB" 在 char_units 下宽 11.0（'·' 计 2.0）
+    let kb_512 = 524_288; // " · 512 KB" 在 char_units 下宽 10.0
+
+    // 1. 宽度充足：完整拼接 "<相对路径> · <大小>"。
+    let path = r"2025\Summer\01.jpg";
+    assert_eq!(
+        elide_path_with_size_single_line(path, Some(mb_235), 29.0, char_units),
+        r"2025\Summer\01.jpg · 2.35 MB"
+    );
+    assert_eq!(
+        elide_path_with_size_single_line("cover.png", Some(kb_512), 19.0, char_units),
+        "cover.png · 512 KB"
+    );
+
+    // 2. 中度窄窗：固定保留 " · <大小>"，向左省略前置目录。
+    assert_eq!(
+        elide_path_with_size_single_line(path, Some(mb_235), 28.0, char_units),
+        r"…\Summer\01.jpg · 2.35 MB"
+    );
+    assert_eq!(
+        elide_path_with_size_single_line(path, Some(mb_235), 20.0, char_units),
+        r"…\01.jpg · 2.35 MB"
+    );
+
+    // 3. 中度窄窗（中文/日文多字节字符）：保后缀并对文件名主名做字符边界中间省略。
+    let subdir_long = r"2025\夏\超长中文插画标题名称.png";
+    let elided_sub = elide_path_with_size_single_line(subdir_long, Some(mb_235), 30.0, char_units);
+    assert!(
+        elided_sub.starts_with(r"…\") && elided_sub.ends_with(".png · 2.35 MB"),
+        "expected subdir ellipsis and suffix preserved, got: {elided_sub}"
+    );
+    assert!(elided_sub.contains('超') && elided_sub.contains('称') && elided_sub.contains('…'));
+    assert!(char_units(&elided_sub) <= 30.0);
+
+    let root_long = "さくらイラスト最終版_01.webp";
+    let elided_root = elide_path_with_size_single_line(root_long, Some(kb_512), 28.0, char_units);
+    assert!(
+        !elided_root.starts_with(r"…\") && elided_root.ends_with(".webp · 512 KB"),
+        "root file must not gain subdir prefix: {elided_root}"
+    );
+    assert!(elided_root.starts_with('さ') && elided_root.contains('…'));
+    assert!(char_units(&elided_root) <= 28.0);
+
+    // 4. 极窄窗：携带大小会使左侧路径退化为纯 "…" 或空串时，舍弃后缀回退纯路径省略。
+    let short_path = r"2025\01.jpg"; // 11.0 单位
+    assert_eq!(elide_path_single_line(short_path, 2.0, char_units), "…");
+    assert_eq!(
+        elide_path_with_size_single_line(short_path, Some(mb_235), 13.0, char_units),
+        short_path
+    );
+    assert_eq!(
+        elide_path_with_size_single_line(short_path, Some(mb_235), 12.0, char_units),
+        short_path
+    );
+    assert_eq!(
+        elide_path_with_size_single_line(short_path, Some(mb_235), 1.0, char_units),
+        ""
+    );
+
+    // 5. 原路径本身就是 "…" 时：宽足可携带大小，超窄回退纯 "…"。
+    assert_eq!(
+        elide_path_with_size_single_line("…", Some(kb_512), 12.0, char_units),
+        "… · 512 KB"
+    );
+    assert_eq!(
+        elide_path_with_size_single_line("…", Some(kb_512), 11.0, char_units),
+        "…"
+    );
+}
+
+#[test]
+fn elide_path_with_size_single_line_retries_on_kerning_overflow_and_falls_back_cleanly() {
+    let mb_235 = 2_464_154; // isolated " · 2.35 MB" = 11.0
+    let path = r"2025\Summer\ArtistA\01.jpg"; // 26.0
+
+    // 模拟字偶距：路径与 " · " 相接时额外多出 1.2 单位。
+    // max_width = 29.0：
+    // - 首次扣除孤立后缀宽 11.0 得到 18.0，路径省略为 "…\ArtistA\01.jpg"（17.0）；
+    // - 拼回后缀后真实宽 = 17.0 + 11.0 + 1.2 = 29.2 > 29.0；
+    // - 按 path_width.min(avail) - overflow = 16.8 有界收窄重试，产出 "…\01.jpg · 2.35 MB"（21.2）。
+    let kerning_units = |s: &str| {
+        char_units(s)
+            + if !s.starts_with(" · ") && s.contains(" · ") {
+                1.2
+            } else {
+                0.0
+            }
+    };
+    let fitted = elide_path_with_size_single_line(path, Some(mb_235), 29.0, kerning_units);
+    assert_eq!(fitted, r"…\01.jpg · 2.35 MB");
+    assert!(kerning_units(&fitted) <= 29.0);
+
+    // 极端字偶距膨胀导致任何非空路径 + 后缀都无法容纳：安全回退纯路径省略。
+    let heavy_kerning = |s: &str| {
+        char_units(s)
+            + if !s.starts_with(" · ") && s.contains(" · ") {
+                20.0
+            } else {
+                0.0
+            }
+    };
+    assert_eq!(
+        elide_path_with_size_single_line(r"2025\01.jpg", Some(mb_235), 25.0, heavy_kerning),
+        r"2025\01.jpg"
     );
 }
