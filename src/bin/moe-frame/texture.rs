@@ -73,6 +73,7 @@ impl FrameApp {
         let color = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
         // 暂存新纹理，待核心提交显示后转正；转场期间与旧图共存
         // 跨帧绘制，完成时刻才转正（工单 02）。
+        self.incoming_file_size = image.file_size_bytes;
         self.incoming =
             Some(ctx.load_texture("moe-frame-incoming", color, egui::TextureOptions::LINEAR));
     }

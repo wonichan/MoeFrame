@@ -83,7 +83,9 @@ pub(super) fn test_app(test_id: &str) -> (crate::FrameApp, std::path::PathBuf) {
         started: true,
         first_image_marked: true,
         texture: None,
+        texture_file_size: None,
         incoming: None,
+        incoming_file_size: None,
         transition: None,
         hwnd: 0,
         press_window_pos: None,
@@ -315,6 +317,49 @@ pub(super) fn click_settings_text(
         vec![pointer_button(pos, PointerButton::Primary, false)],
     );
     run_settings_frame(app, ctx, Vec::new())
+}
+
+pub(super) fn test_display_image(
+    path: &std::path::Path,
+    file_size_bytes: Option<u64>,
+) -> moe_frame::loading::DisplayImage {
+    moe_frame::loading::DisplayImage {
+        path: path.to_path_buf(),
+        file_size_bytes,
+        source_pixels: [4, 3],
+        scaled_pixels: [1, 1],
+        display_pixels: [1, 1],
+        rgba: vec![255, 255, 255, 255],
+    }
+}
+
+pub(super) fn seed_showing_image_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    image_path: &std::path::Path,
+    file_size_bytes: Option<u64>,
+) {
+    app.core.handle(moe_frame::app_core::Intent::FolderPicked(
+        folder.to_path_buf(),
+    ));
+    app.core
+        .handle(moe_frame::app_core::Intent::ScanCompleted(vec![
+            image_path.to_path_buf()
+        ]));
+    let seq = app
+        .pipeline
+        .begin_load(moe_frame::loading::DisplayMode::Fit, [400, 300]);
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let prev_rx = std::mem::replace(&mut app.reply_rx, reply_rx);
+    reply_tx
+        .send(crate::Reply::Loaded {
+            seq,
+            image: Some(test_display_image(image_path, file_size_bytes)),
+        })
+        .expect("reply channel open");
+    app.drain_replies(ctx);
+    app.reply_rx = prev_rx;
 }
 
 pub(super) fn seed_showing_image(

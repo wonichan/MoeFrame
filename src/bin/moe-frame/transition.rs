@@ -307,10 +307,12 @@ impl FrameApp {
         self.dispatch(ctx, effects);
         if self.incoming.is_some() {
             self.texture = self.incoming.take();
+            self.texture_file_size = self.incoming_file_size.take();
             self.pipeline.promote_incoming();
         }
         if self.core.view() == View::Empty {
             self.texture = None;
+            self.texture_file_size = None;
             self.pipeline.clear_current();
             self.reset_hover_path(now_ms(ctx));
         }
