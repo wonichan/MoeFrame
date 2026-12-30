@@ -4,16 +4,16 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** needs-info
 
 ## Acceptance criteria
 
-- [ ] `FrameApp` 维护与 `texture`/`incoming` 严格配对的 `texture_file_size`/`incoming_file_size`，并在 `upload`、`Effect::Scan`、`Reply::ScanCompleted`（空图库）、`Reply::Refreshed`（`RefreshDecision::Swap`）、`finish_navigation_load`、`advance_transition` 与 `apply_image_removed` 中同步写入、转正与清空。
-- [ ] `hover_image_target` / `hover_display_info` 保证路径与文件字节数同源配对：切换动画且双槽就绪时取 `(transition.target, self.incoming_file_size)`，否则取 `(showing_path, self.texture_file_size)`，空状态返回 `None`。
-- [ ] `paint_hover_path` 调用 `elide_path_with_size_single_line`，保持单行同字号同色同胶囊、三外观裁剪、只读鼠标透传、并发抑制让位与稳态零重绘基线（全显/全隐均 `HoverWakeup::None`）不变；字节数缺失时静默降级为纯相对路径。
-- [ ] 无头 UI 回归测试覆盖：有大小显示 `<相对路径> · <大小>`、无大小静默降级纯路径、三外观内裁剪不误触、切换动画即时切换目标新图路径与大小且不打断显现、动画完成后保持一致、显示数据刷新更新文件大小、空状态同步清空、窄窗三级降级（保大小省路径 → 极窄窗弃大小保路径 → 极端小跳过）、全显与全隐稳态 `HoverWakeup::None`。
-- [ ] 更新 `README.md` 中悬停信息浮层段落与操作表描述，严格符合 `GLOSSARY.md` 术语口径。
-- [ ] 仓库唯一检查入口 `powershell -File scripts/check.ps1` 通过。
+- [x] `FrameApp` 维护与 `texture`/`incoming` 严格配对的 `texture_file_size`/`incoming_file_size`，并在 `upload`、`Effect::Scan`、`Reply::ScanCompleted`（空图库）、`Reply::Refreshed`（`RefreshDecision::Swap`）、`finish_navigation_load`、`advance_transition` 与 `apply_image_removed` 中同步写入、转正与清空。
+- [x] `hover_image_target` / `hover_display_info` 保证路径与文件字节数同源配对：切换动画且双槽就绪时取 `(transition.target, self.incoming_file_size)`，否则取 `(showing_path, self.texture_file_size)`，空状态返回 `None`。
+- [x] `paint_hover_path` 调用 `elide_path_with_size_single_line`，保持单行同字号同色同胶囊、三外观裁剪、只读鼠标透传、并发抑制让位与稳态零重绘基线（全显/全隐均 `HoverWakeup::None`）不变；字节数缺失时静默降级为纯相对路径。
+- [x] 无头 UI 回归测试覆盖：有大小显示 `<相对路径> · <大小>`、无大小静默降级纯路径、三外观内裁剪不误触、切换动画即时切换目标新图路径与大小且不打断显现、动画完成后保持一致、显示数据刷新更新文件大小、空状态同步清空、窄窗三级降级（保大小省路径 → 极窄窗弃大小保路径 → 极端小跳过）、全显与全隐稳态 `HoverWakeup::None`。
+- [x] 更新 `README.md` 中悬停信息浮层段落与操作表描述，严格符合 `GLOSSARY.md` 术语口径。
+- [x] 仓库唯一检查入口 `powershell -File scripts/check.ps1` 通过。
 
 ## Context
 
@@ -22,3 +22,5 @@
 - 代码范围：`src/bin/moe-frame.rs`、`src/bin/moe-frame/app.rs`、`src/bin/moe-frame/texture.rs`、`src/bin/moe-frame/transition.rs`、`src/bin/moe-frame/image_actions.rs`、`src/bin/moe-frame/frame_paint.rs`、`src/bin/moe-frame/ui_regressions/harness.rs`、`src/bin/moe-frame/ui_regressions/hover_path_display.rs`、`src/bin/moe-frame/ui_regressions/hover_path_lifecycle.rs`、`README.md`
 
 ## Comments
+
+- 2026-12-30 代码、无头 UI 回归测试、`README.md` 更新与双轴评审修复已完成（集成分支 `feature/hover-image-size`：`db1451c` 初次落地，`968a944` 收敛 `TextureSlot`、命名 `HoverImageTarget` / `HoverDisplayInfo`、消除重复常量/测试夹具与内部字段断言并补齐极简外观裁剪及真实字体文件名中间省略断言），`powershell -File scripts/check.ps1` 全绿通过。置为 `needs-info`：待用户在 Windows 实机按父规格「Windows 实机验收边界」完成 4 项人工验收（资源管理器体积口径核对、拖窄三级降级与异形相框/圆角内沿目检、连续切图同步跳变、静止悬停/全隐 CPU 归零）后再转为 `resolved`。

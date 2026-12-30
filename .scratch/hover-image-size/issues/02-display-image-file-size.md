@@ -4,15 +4,15 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Acceptance criteria
 
-- [ ] `DisplayImage` 新增 `pub file_size_bytes: Option<u64>`。
-- [ ] `load_image_observed` 直接复用已打开的 `File` 句柄读取元数据长度，不新增第二次文件打开或路径查询；元数据查询失败时记录 `None` 且图片正常解码返回。
-- [ ] 预加载缓存与刷新继续复用 `DisplayImage` 结构，不剥离或丢弃 `file_size_bytes`。
-- [ ] `tests/decode_equivalence.rs` 断言 `load_display` 与 `load_image` 返回的 `file_size_bytes` 一致，且等于真实临时图片文件在磁盘上的 `std::fs::metadata(path).unwrap().len()`。
-- [ ] `cargo test --test decode_equivalence` 通过。
+- [x] `DisplayImage` 新增 `pub file_size_bytes: Option<u64>`。
+- [x] `load_image_observed` 直接复用已打开的 `File` 句柄读取元数据长度，不新增第二次文件打开或路径查询；元数据查询失败时记录 `None` 且图片正常解码返回。
+- [x] 预加载缓存与刷新继续复用 `DisplayImage` 结构，不剥离或丢弃 `file_size_bytes`。
+- [x] `tests/decode_equivalence.rs` 断言 `load_display` 与 `load_image` 返回的 `file_size_bytes` 一致，且等于真实临时图片文件在磁盘上的 `std::fs::metadata(path).unwrap().len()`。
+- [x] `cargo test --test decode_equivalence` 通过。
 
 ## Context
 
@@ -20,3 +20,5 @@
 - 代码范围：`src/loading.rs`、`tests/decode_equivalence.rs`
 
 ## Comments
+
+- 2026-12-30 已在集成分支 `feature/hover-image-size` 完成并验证（提交 `d5a8085`）：`DisplayImage.file_size_bytes` 复用已打开 `File` 句柄读取元数据长度（失败静默记 `None`），`tests/decode_equivalence.rs` 与全量 `scripts/check.ps1` 均通过，置为 `resolved`。注：常规文件难以可靠注入 `file.metadata()` 失败，仅通过代码路径核对保证降级为 `None`。
