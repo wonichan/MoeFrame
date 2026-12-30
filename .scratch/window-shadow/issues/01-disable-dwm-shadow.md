@@ -13,7 +13,7 @@
 
 **Blocked by:** None（基线 main @ 50687a8，含 PR #12 置顶守擂）。
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -70,3 +70,5 @@
   使 DWM 按带框窗口画框架影；剥样式 + 自研模态环接管拖动/
   缩放由工单 02（02-strip-frame-styles.md）实现，本票的 DWM
   调用与日志保留作基线对照。
+
+- 2026-12-10：用户在本聊天确认本工单的实机清单已全部验完，Status 置 resolved，验证债清零。
