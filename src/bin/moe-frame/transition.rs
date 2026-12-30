@@ -323,9 +323,9 @@ impl FrameApp {
     pub(crate) fn paint_stage(&self, painter: &egui::Painter, image_rect: egui::Rect) -> bool {
         let Some(transition) = &self.transition else {
             return match &self.texture {
-                Some(texture) => {
+                Some(slot) => {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    painter.image(texture.id(), image_rect, uv, egui::Color32::WHITE);
+                    painter.image(slot.handle.id(), image_rect, uv, egui::Color32::WHITE);
                     true
                 }
                 None => false,
@@ -339,7 +339,15 @@ impl FrameApp {
         let now = (painter.ctx().input(|input| input.time) * 1000.0) as u64;
         let p = transition.progress(now);
         let elapsed_ms = now.saturating_sub(transition.started_ms);
-        paint_transition(painter, transition, p, elapsed_ms, old, new, image_rect);
+        paint_transition(
+            painter,
+            transition,
+            p,
+            elapsed_ms,
+            &old.handle,
+            &new.handle,
+            image_rect,
+        );
         true
     }
 }

@@ -1,4 +1,4 @@
-//! 悬停相对路径浮层纯逻辑：图库相对路径计算、单行智能省略与停留/淡入淡出状态机。
+//! 悬停信息浮层纯逻辑：图库相对路径计算、单行智能省略与停留/淡入淡出状态机。
 //!
 //! 本模块不依赖任何 GUI 与操作系统 API，供正式相框与集成测试共用。
 
@@ -152,6 +152,106 @@ where
     } else {
         String::new()
     }
+}
+
+const BYTES_PER_KB: u128 = 1_024;
+const BYTES_PER_MB: u128 = 1_024 * BYTES_PER_KB;
+const BYTES_PER_GB: u128 = 1_024 * BYTES_PER_MB;
+
+/// 按 1024 进制格式化磁盘文件大小（对齐 Windows 口径，全程 `u128` 整数四舍五入防浮点漂移与溢出）：
+/// - 小于 `1024` 字节（含 `0`）：固定 `< 1 KB`；
+/// - `1 KB` 至小于 `1 MB`：整数 `KB`，达 `1024` 自动进位为 `1.00 MB`；
+/// - `1 MB` 至小于 `1 GB`：保留两位小数的 `MB`，达 `1024.00` 自动进位为 `1.00 GB`；
+/// - `1 GB` 及以上：保留两位小数的 `GB`。
+pub fn format_file_size(bytes: u64) -> String {
+    let b = u128::from(bytes);
+    if b < BYTES_PER_KB {
+        return "< 1 KB".to_owned();
+    }
+    if b < BYTES_PER_MB {
+        let kb = (b + BYTES_PER_KB / 2) / BYTES_PER_KB;
+        if kb >= 1_024 {
+            return "1.00 MB".to_owned();
+        }
+        return format!("{kb} KB");
+    }
+    if b < BYTES_PER_GB {
+        let mb_hundredths = (b * 100 + BYTES_PER_MB / 2) / BYTES_PER_MB;
+        if mb_hundredths >= 102_400 {
+            return "1.00 GB".to_owned();
+        }
+        return format!("{}.{:02} MB", mb_hundredths / 100, mb_hundredths % 100);
+    }
+    let gb_hundredths = (b * 100 + BYTES_PER_GB / 2) / BYTES_PER_GB;
+    format!("{}.{:02} GB", gb_hundredths / 100, gb_hundredths % 100)
+}
+
+const MAX_KERNING_RETRIES: usize = 8;
+
+/// 单行相对路径与文件大小组合省略（三级降级）：
+/// 1. `path` 为空或 `max_width` 非正/非有限值返回空串；
+/// 2. `file_size_bytes` 为 `None` 时直接委托 `elide_path_single_line`；
+/// 3. 宽度充足时返回 `<path> · <大小>`；
+/// 4. 超宽时扣除 ` · <大小>` 宽度对左侧路径调用 `elide_path_single_line`，
+///    并用 `measure` 校验拼回后缀后的真实宽度（字偶距微溢时按
+///    `path_width.min(avail_for_path) - overflow` 有界收窄重试），
+///    若左侧非空且未退化为纯 `…`（原路径本身为 `…` 除外）则返回 `<省略后路径> · <大小>`；
+/// 5. 否则舍弃大小后缀，回退纯路径单行省略 `elide_path_single_line(path, max_width, measure)`。
+pub fn elide_path_with_size_single_line<F>(
+    path: &str,
+    file_size_bytes: Option<u64>,
+    max_width: f32,
+    mut measure: F,
+) -> String
+where
+    F: FnMut(&str) -> f32,
+{
+    if path.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
+        return String::new();
+    }
+    let Some(bytes) = file_size_bytes else {
+        return elide_path_single_line(path, max_width, measure);
+    };
+
+    let suffix = format!(" · {}", format_file_size(bytes));
+    let full = format!("{path}{suffix}");
+    if measure(&full) <= max_width {
+        return full;
+    }
+
+    let suffix_width = measure(&suffix);
+    if suffix_width.is_finite() {
+        let mut avail_for_path = max_width - suffix_width;
+        for _ in 0..MAX_KERNING_RETRIES {
+            if !avail_for_path.is_finite() || avail_for_path <= 0.0 {
+                break;
+            }
+            let elided_path = elide_path_single_line(path, avail_for_path, &mut measure);
+            if elided_path.is_empty() || (elided_path == "…" && path != "…") {
+                break;
+            }
+            let candidate = format!("{elided_path}{suffix}");
+            let candidate_width = measure(&candidate);
+            if candidate_width <= max_width {
+                return candidate;
+            }
+            let overflow = candidate_width - max_width;
+            if !overflow.is_finite() || overflow <= 0.0 {
+                break;
+            }
+            let path_width = measure(&elided_path);
+            if !path_width.is_finite() {
+                break;
+            }
+            let next_avail = path_width.min(avail_for_path) - overflow;
+            if !next_avail.is_finite() || next_avail <= 0.0 || next_avail >= avail_for_path {
+                break;
+            }
+            avail_for_path = next_avail;
+        }
+    }
+
+    elide_path_single_line(path, max_width, measure)
 }
 
 /// 悬停相对路径浮层进入画面区域后的停留延迟（毫秒）。

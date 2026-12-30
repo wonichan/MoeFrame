@@ -64,10 +64,19 @@ fn assert_both_accept(path: &Path, target: [u32; 2], mode: DisplayMode, limits: 
     let v = validation.unwrap_or_else(|error| panic!("validator must accept {ctx}: {error}"));
     let p = product.unwrap_or_else(|error| panic!("product must accept {ctx}: {error}"));
     assert_images_equal(&v, &p, &ctx);
+    assert_eq!(
+        p.file_size_bytes,
+        Some(std::fs::metadata(path).unwrap().len()),
+        "file_size_bytes disk len: {ctx}"
+    );
 }
 
 fn assert_images_equal(validation: &DisplayImage, product: &DisplayImage, ctx: &str) {
     assert_eq!(validation.path, product.path, "path: {ctx}");
+    assert_eq!(
+        validation.file_size_bytes, product.file_size_bytes,
+        "file_size_bytes: {ctx}"
+    );
     assert_eq!(
         validation.source_pixels, product.source_pixels,
         "source_pixels: {ctx}"
@@ -224,7 +233,8 @@ fn encoded_length_above_max_alloc_does_not_reject_bounded_output() {
         max_height: 12_000,
         max_alloc: 2_048,
     };
-    assert!(std::fs::metadata(&padded).unwrap().len() > mid_alloc.max_alloc);
+    let disk_len = std::fs::metadata(&padded).unwrap().len();
+    assert!(disk_len > mid_alloc.max_alloc);
     let (validation, product) = both(&padded, [16, 16], DisplayMode::Fit, mid_alloc);
     let validation = validation.expect("validator must accept: decoded output is within limits");
     let product = product.expect("product must accept: decoded output is within limits");
@@ -232,6 +242,7 @@ fn encoded_length_above_max_alloc_does_not_reject_bounded_output() {
     assert_eq!(validation.scaled_pixels, [16, 16]);
     assert_eq!(validation.display_pixels, [16, 16]);
     assert_images_equal(&validation, &product, "encoded length above max_alloc");
+    assert_eq!(product.file_size_bytes, Some(disk_len));
 }
 
 /// 同一个缩放比例，绘制保留小数，解码按模式取整。

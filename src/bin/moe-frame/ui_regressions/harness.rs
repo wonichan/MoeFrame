@@ -317,6 +317,69 @@ pub(super) fn click_settings_text(
     run_settings_frame(app, ctx, Vec::new())
 }
 
+pub(super) fn test_display_image(
+    path: &std::path::Path,
+    file_size_bytes: Option<u64>,
+) -> moe_frame::loading::DisplayImage {
+    moe_frame::loading::DisplayImage {
+        path: path.to_path_buf(),
+        file_size_bytes,
+        source_pixels: [4, 3],
+        scaled_pixels: [1, 1],
+        display_pixels: [1, 1],
+        rgba: vec![255, 255, 255, 255],
+    }
+}
+
+pub(super) fn seed_showing_image_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    image_path: &std::path::Path,
+    file_size_bytes: Option<u64>,
+) {
+    seed_library_via_loaded_reply(app, ctx, folder, &[image_path], file_size_bytes);
+}
+
+pub(super) fn seed_two_image_library_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    first: &std::path::Path,
+    second: &std::path::Path,
+    first_file_size_bytes: Option<u64>,
+) {
+    seed_library_via_loaded_reply(app, ctx, folder, &[first, second], first_file_size_bytes);
+}
+
+fn seed_library_via_loaded_reply(
+    app: &mut crate::FrameApp,
+    ctx: &Context,
+    folder: &std::path::Path,
+    images: &[&std::path::Path],
+    first_file_size_bytes: Option<u64>,
+) {
+    app.core.handle(moe_frame::app_core::Intent::FolderPicked(
+        folder.to_path_buf(),
+    ));
+    app.core.handle(moe_frame::app_core::Intent::ScanCompleted(
+        images.iter().map(|path| path.to_path_buf()).collect(),
+    ));
+    let seq = app
+        .pipeline
+        .begin_load(moe_frame::loading::DisplayMode::Fit, [400, 300]);
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let prev_rx = std::mem::replace(&mut app.reply_rx, reply_rx);
+    reply_tx
+        .send(crate::Reply::Loaded {
+            seq,
+            image: Some(test_display_image(images[0], first_file_size_bytes)),
+        })
+        .expect("reply channel open");
+    app.drain_replies(ctx);
+    app.reply_rx = prev_rx;
+}
+
 pub(super) fn seed_showing_image(
     app: &mut crate::FrameApp,
     ctx: &Context,
@@ -343,7 +406,10 @@ pub(super) fn seed_showing_image(
     );
     app.pipeline.promote_incoming();
     let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
-    app.texture = Some(ctx.load_texture("test-image", image, egui::TextureOptions::LINEAR));
+    app.texture = Some(crate::TextureSlot {
+        handle: ctx.load_texture("test-image", image, egui::TextureOptions::LINEAR),
+        file_size_bytes: None,
+    });
 }
 
 pub(super) fn find_painted_text_alpha(output: &egui::FullOutput, text: &str) -> Option<u8> {
@@ -428,7 +494,10 @@ pub(super) fn seed_two_image_library(
     );
     app.pipeline.promote_incoming();
     let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
-    app.texture = Some(ctx.load_texture("test-first", image, egui::TextureOptions::LINEAR));
+    app.texture = Some(crate::TextureSlot {
+        handle: ctx.load_texture("test-first", image, egui::TextureOptions::LINEAR),
+        file_size_bytes: None,
+    });
 }
 
 pub(super) fn run_unfocused_hover_frame_at(

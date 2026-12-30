@@ -606,14 +606,18 @@ impl FrameApp {
         self.paint_hover_path(painter, image_rect);
     }
 
-    /// 在画面区域 `image_rect` 底部居中只读绘制悬停相对路径浮层（与底部轻提示同源视觉），
+    /// 在画面区域 `image_rect` 底部居中只读绘制悬停信息浮层（与底部轻提示同源视觉），
     /// 严格裁剪在 `image_rect` 内、不注册交互控件，画面区域过小时安全跳过。
     pub(crate) fn paint_hover_path(&self, painter: &egui::Painter, image_rect: egui::Rect) {
         let opacity = self.hover_frame.opacity;
         if opacity <= 0.0 || image_rect.width() < 56.0 || image_rect.height() < 36.0 {
             return;
         }
-        let Some(raw_rel) = self.hover_relative_path() else {
+        let Some(HoverDisplayInfo {
+            relative_path: raw_rel,
+            file_size_bytes,
+        }) = self.hover_display_info()
+        else {
             return;
         };
         let layout = BottomCapsuleLayout::for_rect(image_rect);
@@ -625,8 +629,9 @@ impl FrameApp {
             return;
         }
         let font = egui::FontId::proportional(13.5);
-        let elided = moe_frame::hover_path::elide_path_single_line(
+        let elided = moe_frame::hover_path::elide_path_with_size_single_line(
             &raw_rel,
+            file_size_bytes,
             layout.max_text_w,
             |candidate| {
                 painter

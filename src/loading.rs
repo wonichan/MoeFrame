@@ -23,6 +23,8 @@ pub struct DecodeLimits {
 #[derive(Debug)]
 pub struct DisplayImage {
     pub path: PathBuf,
+    /// 图片文件在磁盘上的字节数；元数据查询失败时为 `None`。
+    pub file_size_bytes: Option<u64>,
     pub source_pixels: [u32; 2],
     pub scaled_pixels: [u32; 2],
     pub display_pixels: [u32; 2],
@@ -106,6 +108,7 @@ pub(crate) fn load_image_observed(
     }
     observe(DecodePhase::Opening);
     let file = File::open(path).map_err(|e| fail(e.to_string()))?;
+    let file_size_bytes = file.metadata().ok().map(|m| m.len());
     let format = ImageFormat::from_path(path).map_err(|e| fail(e.to_string()))?;
     let mut reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
@@ -155,6 +158,7 @@ pub(crate) fn load_image_observed(
     observe(DecodePhase::DisplayReady);
     Ok(DisplayImage {
         path: path.to_owned(),
+        file_size_bytes,
         source_pixels: [width, height],
         scaled_pixels: [dw, dh],
         display_pixels,
