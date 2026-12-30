@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 02
 
-**Status:** needs-info
+**Status:** resolved
 
 ## Acceptance criteria
 
@@ -24,3 +24,5 @@
 ## Comments
 
 - 2026-12-30 代码、无头 UI 回归测试、`README.md` 更新与双轴评审修复已完成（集成分支 `feature/hover-image-size`：`db1451c` 初次落地，`968a944` 收敛 `TextureSlot`、命名 `HoverImageTarget` / `HoverDisplayInfo`、消除重复常量/测试夹具与内部字段断言并补齐极简外观裁剪及真实字体文件名中间省略断言），`powershell -File scripts/check.ps1` 全绿通过。置为 `needs-info`：待用户在 Windows 实机按父规格「Windows 实机验收边界」完成 4 项人工验收（资源管理器体积口径核对、拖窄三级降级与异形相框/圆角内沿目检、连续切图同步跳变、静止悬停/全隐 CPU 归零）后再转为 `resolved`。
+
+- 2026-12-30：用户在本聊天确认已人工实机验收通过，`Status` 置 `resolved`。
