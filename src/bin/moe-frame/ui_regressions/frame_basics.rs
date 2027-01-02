@@ -423,3 +423,97 @@ fn apply_image_removed_clears_state_when_last_image_is_removed() {
     assert!(app.pipeline.current_key().is_none());
     let _ = std::fs::remove_dir_all(temp);
 }
+
+#[test]
+fn settings_move_target_rows_place_path_above_its_own_delete_button_and_delete_works() {
+    let (mut app, temp) = test_app("move-target-row-order-and-delete");
+    let ctx = Context::default();
+    let config_path = temp.join("config.toml");
+
+    let first_path = r"E:\picture\first_dir".to_owned();
+    let missing_path = r"E:\picture\missing_renamed_dir".to_owned();
+    app.move_targets = vec![
+        moe_frame::config::MoveTarget {
+            path: first_path.clone(),
+            alias: None,
+        },
+        moe_frame::config::MoveTarget {
+            path: missing_path.clone(),
+            alias: None,
+        },
+    ];
+    app.sync.save_move_targets(&app.move_targets);
+
+    app.request_settings(&ctx);
+    assert!(app.settings_open);
+
+    let output = run_settings_frame(&mut app, &ctx, Vec::new());
+    let first_path_pos =
+        painted_text_center(&output, &first_path).expect("first move target path must be painted");
+    let missing_path_pos = painted_text_center(&output, &missing_path)
+        .expect("second move target path must be painted");
+
+    let mut delete_positions: Vec<Pos2> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(shape) if shape.galley.text() == "删除" => {
+                Some(shape.pos + shape.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .collect();
+    delete_positions.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(
+        delete_positions.len(),
+        2,
+        "each move target row must paint its own 删除 button"
+    );
+
+    // 每条常用移动目录必须先显示路径、再紧跟该条目的编辑与「删除」按钮，
+    // 防止路径贴在上一条按钮下方而让人误把下一条按钮当成本条按钮、末条显得「没有删除按钮」。
+    assert!(
+        first_path_pos.y < delete_positions[0].y,
+        "first path (y={}) must appear above its own 删除 button (y={})",
+        first_path_pos.y,
+        delete_positions[0].y
+    );
+    assert!(
+        delete_positions[0].y < missing_path_pos.y,
+        "first 删除 button (y={}) must appear above second path (y={})",
+        delete_positions[0].y,
+        missing_path_pos.y
+    );
+    assert!(
+        missing_path_pos.y < delete_positions[1].y,
+        "second path (y={}) must appear above its own 删除 button (y={})",
+        missing_path_pos.y,
+        delete_positions[1].y
+    );
+
+    // 点击第二条（已改名/不存在目录）路径正下方的「删除」按钮：立即从内存与磁盘移除该条。
+    let del_pos = delete_positions[1];
+    run_settings_frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(del_pos),
+            pointer_button(del_pos, PointerButton::Primary, true),
+        ],
+    );
+    run_settings_frame(
+        &mut app,
+        &ctx,
+        vec![pointer_button(del_pos, PointerButton::Primary, false)],
+    );
+    let after = run_settings_frame(&mut app, &ctx, Vec::new());
+
+    assert_eq!(app.move_targets.len(), 1);
+    assert_eq!(app.move_targets[0].path, first_path);
+    assert!(painted_text_center(&after, &missing_path).is_none());
+    let disk = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!disk.contains("missing_renamed_dir"), "{disk}");
+    assert!(disk.contains("first_dir"), "{disk}");
+
+    let _ = std::fs::remove_dir_all(temp);
+}

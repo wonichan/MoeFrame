@@ -261,7 +261,12 @@ impl FrameApp {
             render_settings_panel(ui, session, &snapshot, picks_ref, enter);
         });
         let actions = self.session.end_frame(picks, viewport_focused_now);
-        self.execute_session_actions(ctx, actions, now);
+        if !actions.is_empty() {
+            self.execute_session_actions(ctx, actions, now);
+            if self.settings_open {
+                ctx.request_repaint_of(settings_viewport_id());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -553,51 +558,64 @@ fn render_settings_panel(
                     let target_len = move_targets_now.len();
                     for (index, target) in move_targets_now.iter().enumerate() {
                         ui.push_id(("move_target_row", &target.path), |ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(alias_text) = session.move_target_alias_text_mut(index)
-                                {
-                                    let alias_resp = ui.add(
-                                        egui::TextEdit::singleline(alias_text)
-                                            .hint_text("自定义别名（可选）")
-                                            .desired_width(190.0),
-                                    );
-                                    if let Some(was_focused) =
-                                        session.move_target_alias_focus_mut(index)
-                                    {
-                                        let (entered, blurred) =
-                                            track_draft_field(&alias_resp, was_focused, enter);
-                                        if entered || blurred {
-                                            picks_ref.move_target_alias_commit = Some(index);
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&target.path)
+                                                .small()
+                                                .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&target.path);
+                                    ui.horizontal(|ui| {
+                                        if let Some(alias_text) =
+                                            session.move_target_alias_text_mut(index)
+                                        {
+                                            let alias_resp = ui.add(
+                                                egui::TextEdit::singleline(alias_text)
+                                                    .hint_text("自定义别名（可选）")
+                                                    .desired_width(190.0),
+                                            );
+                                            if let Some(was_focused) =
+                                                session.move_target_alias_focus_mut(index)
+                                            {
+                                                let (entered, blurred) = track_draft_field(
+                                                    &alias_resp,
+                                                    was_focused,
+                                                    enter,
+                                                );
+                                                if entered || blurred {
+                                                    picks_ref.move_target_alias_commit =
+                                                        Some(index);
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                                if ui
-                                    .add_enabled(index > 0, egui::Button::new("↑"))
-                                    .on_hover_text("上移")
-                                    .clicked()
-                                {
-                                    picks_ref.move_target_up = Some(index);
-                                }
-                                if ui
-                                    .add_enabled(index + 1 < target_len, egui::Button::new("↓"))
-                                    .on_hover_text("下移")
-                                    .clicked()
-                                {
-                                    picks_ref.move_target_down = Some(index);
-                                }
-                                if ui.button("删除").clicked() {
-                                    picks_ref.move_target_remove = Some(index);
-                                }
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&target.path)
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&target.path);
+                                        if ui
+                                            .add_enabled(index > 0, egui::Button::new("↑"))
+                                            .on_hover_text("上移")
+                                            .clicked()
+                                        {
+                                            picks_ref.move_target_up = Some(index);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < target_len,
+                                                egui::Button::new("↓"),
+                                            )
+                                            .on_hover_text("下移")
+                                            .clicked()
+                                        {
+                                            picks_ref.move_target_down = Some(index);
+                                        }
+                                        if ui.button("删除").clicked() {
+                                            picks_ref.move_target_remove = Some(index);
+                                        }
+                                    });
+                                });
                         });
                     }
                 }
